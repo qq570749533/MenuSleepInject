@@ -1,4 +1,4 @@
-// MenuSleepInject 1.7.0
+// MenuSleepInject 1.8.0
 //
 // 1.5.0 日志给出的关键事实（同一实例，按时间）：
 //   viewDidLoad       items=0  views=0  vh=77
@@ -20,11 +20,12 @@
 //      CCRespring 自己的二进制里没有任何指示器类，这是控制中心占位视图留下的。
 //   5) 分隔线：对每一行都做一次"细线取消隐藏"，不只针对休眠——第一行的分隔线
 //      实际画在下一行的顶部，只处理自己那一行会漏。
-//   6) 1.6.0 日志显示：只有第一次展开的那份 contentViewController 补跑 populate 后
-//      能出 7 条（vh 从 77 长到 485）；之后出现的都是 items=0 / vh=97 的空实例。
-//      即"新鲜实例能用、复用实例是坏的"。所以 1.7.0 在菜单收起时把模块缓存的
-//      _contentViewController 置空，让控制中心下次展开重建一份新实例，
-//      每次都走"新实例"这条唯一能成功的路径。
+//   6) 1.7.0 试过收起时清空模块缓存的 _contentViewController，结果更糟：
+//      清空后模块根本不再创建内容页，连日志都没有，只剩占位胶囊。已回退。
+//   7) 1.8.0 的结论：模块复用的那份内容页在收起时被 populate 清成 0 条，
+//      下次展开又不补 populate。那就赶在展开动画开始前的 viewWillAppear 里
+//      补跑（此时 items==0，追加不会重复）；万一系统随后也跑一次造成两轮，
+//      dedupe 立刻摘掉。这是唯一能在"内容上屏前"把清单填好的时机。
 //
 // 诊断日志：/var/mobile/Library/Preferences/menusleepinject.log 与 /tmp/menusleepinject.log
 
@@ -310,9 +311,9 @@ static void syncMenu(id self, const char *tag) {
             ch = c.frame.size.height;
         } @catch (id e) {}
 
-        MSILog(@"%s: items=%lu views=%lu sleep=%d dedup=%d vh=%.1f ch=%.1f",
+        MSILog(@"%s: items=%lu views=%lu sleep=%d dedup=%d vh=%.1f ch=%.1f self=%p",
                tag, (unsigned long)items.count, (unsigned long)c.arrangedSubviews.count,
-               present, removed, vh, ch);
+               present, removed, vh, ch, self);
     } @catch (id e) {
         MSILog(@"%s: exception", tag);
     }
@@ -357,30 +358,6 @@ static void rescueIfEmpty(id self, NSTimeInterval delay) {
     } @catch (id e) {}
 }
 
-#pragma mark - 收尾：让模块下次重建 contentViewController
-
-static void clearModuleContentVC(id self) {
-    @try {
-        __block id module = nil;
-        enumerateIvars(self, ^(Ivar iv, id val) {
-            const char *nm = ivar_getName(iv);
-            if (nm && strcmp(nm, "_module") == 0) { module = val; }
-        });
-        if (!module) { MSILog(@"clearContentVC: no module"); return; }
-
-        unsigned int n = 0;
-        Ivar *ivs = class_copyIvarList(object_getClass(module), &n);
-        for (unsigned int i = 0; i < n; i++) {
-            if (strcmp(ivar_getName(ivs[i]), "_contentViewController") == 0) {
-                object_setIvar(module, ivs[i], nil);
-                MSILog(@"clearContentVC: done (module=%p)", module);
-                break;
-            }
-        }
-        free(ivs);
-    } @catch (id e) {}
-}
-
 #pragma mark - hook
 
 static void (*orig_viewDidLoad)(id, SEL);
@@ -401,12 +378,22 @@ static void hw_populate(id self, SEL _cmd) {
     syncMenuAsync(self, "populate");
 }
 
-// 展开动画进行中：不碰任何 UI，只记日志。
+// 展开动画开始前：清单为空就在这里补跑 populateActions。
+// 这是"内容上屏之前"唯一能填清单的时机，晚了就只能是空胶囊。
 static void hw_viewWillAppear(id self, SEL _cmd, BOOL animated) {
     if (orig_viewWillAppear) { orig_viewWillAppear(self, _cmd, animated); }
+
     NSMutableArray *items = menuItems(self);
-    MSILog(@"viewWillAppear: items=%lu sleep=%d",
-           (unsigned long)items.count, sleepItemIn(self) != nil);
+    MSILog(@"viewWillAppear: items=%lu sleep=%d self=%p",
+           (unsigned long)items.count, sleepItemIn(self) != nil, self);
+
+    if (items.count == 0 && rescueCount(self) < kMaxRescue) {
+        objc_setAssociatedObject(self, &kRescueCountKey,
+                                 @(rescueCount(self) + 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        MSILog(@"viewWillAppear: populate on empty");
+        ((void(*)(id, SEL))objc_msgSend)(self, sel_registerName("populateActions"));
+        syncMenu(self, "viewWillAppear-populate");
+    }
 }
 
 static void hw_viewDidAppear(id self, SEL _cmd, BOOL animated) {
@@ -421,7 +408,6 @@ static void hw_viewDidDisappear(id self, SEL _cmd, BOOL animated) {
     if (orig_viewDidDisappear) { orig_viewDidDisappear(self, _cmd, animated); }
     NSMutableArray *items = menuItems(self);
     MSILog(@"viewDidDisappear: items=%lu self=%p", (unsigned long)items.count, self);
-    clearModuleContentVC(self);
 }
 
 static BOOL classImplementsSelector(Class cls, SEL sel) {
@@ -458,7 +444,7 @@ static void swizzleWhenReady(void) {
                            dispatch_get_main_queue(), ^{ swizzleWhenReady(); });
             return;
         }
-        MSILog(@"=== MenuSleepInject 1.7.0 loaded ===");
+        MSILog(@"=== MenuSleepInject 1.8.0 loaded ===");
         swizzleOwn(cls, @selector(viewDidLoad), (IMP)hw_viewDidLoad, (void **)&orig_viewDidLoad);
         swizzleOwn(cls, sel_registerName("populateActions"), (IMP)hw_populate, (void **)&orig_populate);
         swizzleOwn(cls, @selector(viewWillAppear:), (IMP)hw_viewWillAppear, (void **)&orig_viewWillAppear);

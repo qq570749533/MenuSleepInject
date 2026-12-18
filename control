@@ -1,6 +1,6 @@
 Package: com.sini.menusleepinject
 Name: CCRespring 休眠注入
-Version: 1.7.0
+Version: 1.8.0
 Architecture: iphoneos-arm64e
 Depends: mobilesubstrate (>= 0.9.5000), firmware (>= 14.0)
 Pre-Depends: rootless-compat (>= 0.9)
