@@ -1,0 +1,83 @@
+name: Build MenuSleepInject
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装工具链
+        run: |
+          brew install ldid dpkg xz zstd
+          echo "THEOS=$HOME/theos" >> $GITHUB_ENV
+          echo "$HOME/theos/bin" >> $GITHUB_PATH
+
+      - name: 准备 Theos 与 iOS 16.5 SDK
+        run: |
+          git clone --recursive https://github.com/theos/theos.git "$HOME/theos"
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git /tmp/theos-sdks
+          git -C /tmp/theos-sdks sparse-checkout set iPhoneOS16.5.sdk
+          mkdir -p "$HOME/theos/sdks"
+          cp -R /tmp/theos-sdks/iPhoneOS16.5.sdk "$HOME/theos/sdks/"
+          ls "$HOME/theos/sdks"
+
+      - name: 编译（arm64 + arm64e）
+        run: |
+          make clean || true
+          make -j"$(sysctl -n hw.ncpu)"
+
+      - name: 切 thin arm64e 并重签
+        run: |
+          set -e
+          FAT=$(find .theos/obj -name 'MenuSleepInject.dylib' -not -path '*arm64*' | head -1)
+          [ -n "$FAT" ] || FAT=$(find .theos/obj -maxdepth 2 -name 'MenuSleepInject.dylib' | head -1)
+          echo "FAT=$FAT"
+          lipo -info "$FAT"
+          mkdir -p out
+          lipo "$FAT" -thin arm64e -o out/MenuSleepInject.dylib
+          ldid -S out/MenuSleepInject.dylib
+          echo "--- 复验 ---"
+          lipo -info out/MenuSleepInject.dylib
+          ldid -d out/MenuSleepInject.dylib | head -5
+          echo "--- 关键串 ---"
+          strings -a out/MenuSleepInject.dylib | grep -E "CCRespringCCUIMenuModuleViewController|moon.zzz.fill|lilliana.reverie.external|_menuItemsContainer"
+
+      - name: 组装 RootHide 规范 deb（无前缀 / arm64e）
+        run: |
+          set -e
+          PKG=build_pkg
+          rm -rf "$PKG"
+          mkdir -p "$PKG/DEBIAN" "$PKG/Library/MobileSubstrate/DynamicLibraries"
+          cp control "$PKG/DEBIAN/control"
+          cp out/MenuSleepInject.dylib "$PKG/Library/MobileSubstrate/DynamicLibraries/"
+          cp MenuSleepInject.plist "$PKG/Library/MobileSubstrate/DynamicLibraries/"
+          mkdir -p packages
+          OUT="packages/com.sini.menusleepinject_1.0.0_iphoneos-arm64e.deb"
+          dpkg-deb --root-owner-group -Zzstd -z19 -b "$PKG" "$OUT" \
+            || dpkg-deb --root-owner-group -Zxz -z9 -b "$PKG" "$OUT"
+          ar t "$OUT"
+          ls -la packages/
+
+      - name: 解包复验
+        run: |
+          set -e
+          DEB=$(ls packages/*.deb | head -1)
+          rm -rf vrf && mkdir vrf
+          dpkg-deb -x "$DEB" vrf
+          dpkg-deb -f "$DEB" Package Version Architecture Depends Pre-Depends
+          echo "--- 文件清单（无 var/jb 前缀）---"
+          find vrf -type f | sort
+          lipo -info vrf/Library/MobileSubstrate/DynamicLibraries/MenuSleepInject.dylib
+          ldid -d vrf/Library/MobileSubstrate/DynamicLibraries/MenuSleepInject.dylib
+          plutil -p vrf/Library/MobileSubstrate/DynamicLibraries/MenuSleepInject.plist
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: MenuSleepInject-deb
+          path: packages/*.deb

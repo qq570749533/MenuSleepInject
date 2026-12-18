@@ -1,0 +1,6 @@
+.theos/
+packages/
+build_pkg/
+vrf/
+out/
+*.deb

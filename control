@@ -1,0 +1,9 @@
+Package: com.sini.menusleepinject
+Name: CCRespring 休眠注入
+Version: 1.0.0
+Architecture: iphoneos-arm64e
+Depends: mobilesubstrate (>= 0.9.5000), com.sini.ccrespring, firmware (>= 14.0)
+Pre-Depends: rootless-compat (>= 0.9)
+Maintainer: 一个人的冬季
+Section: Tweaks
+Description: 给 CCRespring 快捷电源菜单注入「休眠」首行条目（走 Reverie 休眠链路）。
