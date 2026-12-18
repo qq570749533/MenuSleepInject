@@ -1,4 +1,4 @@
-// MenuSleepInject 1.9.6
+// MenuSleepInject 1.9.7
 //
 // 1.9.0 装上直接安全模式 —— 崩点几乎可以肯定是"在 populate 里把 _menuItemsContainer
 // 的既有行全部 removeArrangedSubview + removeFromSuperview"，在系统正跑动画/布局时
@@ -297,8 +297,16 @@ static void dumpObject(id obj, const char *label) {
             if (tp && tp[0] == '@') {
                 id v = object_getIvar(obj, ivs[i]);
                 MSILog("   ivar %s = %s (%p)", tn, v ? class_getName(object_getClass(v)) : "nil", v);
-            } else {
-                MSILog("   ivar %s = <%s>", tn, tp ? tp : "?");
+            } else if (tn && tp) {
+                ptrdiff_t off = ivar_getOffset(ivs[i]);
+                char *base = (char *)(__bridge void *)obj;
+                if (tp[0] == 'B' || tp[0] == 'c') {
+                    MSILog("   ivar %s = %d", tn, (int)(*(char *)(base + off)));
+                } else if (tp[0] == 'd') {
+                    MSILog("   ivar %s = %.2f", tn, *(double *)(base + off));
+                } else if (tp[0] == 'q' || tp[0] == 'Q') {
+                    MSILog("   ivar %s = %lld", tn, *(long long *)(base + off));
+                }
             }
         }
         free(ivs);
@@ -380,6 +388,31 @@ static void updateContentHeight(id self, const char *tag) {
     SEL upd = sel_registerName("setNeedsUpdateOfPreferredContentSize");
     if ([self respondsToSelector:upd]) { ((void(*)(id, SEL))objc_msgSend)(self, upd); }
     MSILog("%s: height %.1f -> %.1f (top=%.1f stack=%.1f)", tag, cur.height, want, top, ch);
+}
+
+#pragma mark - 呈现链探针
+
+static void (*orig_present)(id, SEL, UIViewController *, BOOL, void (^)(void));
+
+static void hw_present(id self, SEL _cmd, UIViewController *vc, BOOL animated, void (^completion)(void)) {
+    @try {
+        id p = ((id(*)(id, SEL))objc_msgSend)(self, @selector(presentedViewController));
+        MSILog("present: self=%s(%p) target=%s presented=%s(%p)",
+               class_getName(object_getClass(self)), self,
+               vc ? class_getName(object_getClass(vc)) : "nil",
+               p ? class_getName(object_getClass(p)) : "nil", p);
+        if (p && p != vc) {
+            MSILog("present: stale presented VC -> dismiss then present");
+            ((void(*)(id, SEL, BOOL, void (^)(void)))objc_msgSend)(
+                self, @selector(dismissViewControllerAnimated:completion:), NO, ^{
+                    if (orig_present) { orig_present(self, _cmd, vc, animated, completion); }
+                });
+            return;
+        }
+    } @catch (id e) {
+        MSILog("present: exception %s", [[e description] UTF8String] ?: "?");
+    }
+    if (orig_present) { orig_present(self, _cmd, vc, animated, completion); }
 }
 
 static void ensureSleepFirst(id self, const char *tag) {
@@ -519,7 +552,7 @@ static void swizzleWhenReady(void) {
                            dispatch_get_main_queue(), ^{ swizzleWhenReady(); });
             return;
         }
-        MSILog("=== MenuSleepInject 1.9.6 loaded ===");
+        MSILog("=== MenuSleepInject 1.9.7 loaded ===");
         dumpMethods(cls);
         dumpMethods(class_getSuperclass(cls));
         Class mcls = objc_getClass("CCRespring");
@@ -528,6 +561,7 @@ static void swizzleWhenReady(void) {
         swizzleOwn(cls, @selector(viewWillAppear:), (IMP)hw_viewWillAppear, (void **)&orig_viewWillAppear);
         swizzleOwn(cls, @selector(viewDidAppear:), (IMP)hw_viewDidAppear, (void **)&orig_viewDidAppear);
         swizzleOwn(cls, @selector(viewDidDisappear:), (IMP)hw_viewDidDisappear, (void **)&orig_viewDidDisappear);
+        swizzleOwn(cls, @selector(presentViewController:animated:completion:), (IMP)hw_present, (void **)&orig_present);
     } @catch (id e) {}
 }
 
