@@ -1,4 +1,4 @@
-// MenuSleepInject 1.9.10
+// MenuSleepInject 1.9.11
 //
 // 1.9.0 装上直接安全模式 —— 崩点几乎可以肯定是"在 populate 里把 _menuItemsContainer
 // 的既有行全部 removeArrangedSubview + removeFromSuperview"，在系统正跑动画/布局时
@@ -29,6 +29,7 @@ static NSString *const kSleepTitle = @"休眠";
 
 static void updateContentHeight(id self, const char *tag);
 static void syncVisibleMenuItems(id self, const char *tag);
+static int rebuildRowsFromCache(id self);
 
 static void (*orig_populate)(id, SEL);
 static void (*orig_viewWillAppear)(id, SEL, BOOL);
@@ -263,6 +264,9 @@ static BOOL restoreMenu(id self) {
         }
         MSILog("restore: via addAction: items=%lu views=%lu",
                (unsigned long)items.count, (unsigned long)c.arrangedSubviews.count);
+    } else if (rebuildRowsFromCache(self) > 0) {
+        MSILog("restore: via rebuild items=%lu views=%lu",
+               (unsigned long)items.count, (unsigned long)c.arrangedSubviews.count);
     } else {
         [items addObjectsFromArray:gCachedItems];
         for (UIView *v in gCachedViews) {
@@ -448,6 +452,52 @@ static void hw_present(id self, SEL _cmd, UIViewController *vc, BOOL animated, v
     if (orig_present) { orig_present(self, _cmd, vc, animated, completion); }
 }
 
+
+// 从条目对象里把 title / glyph(UIImage) / handler(block) 抠出来，
+// 再用框架的 addActionWithTitle:glyph:handler: 重新建行 —— 这样得到的是
+// 全新、布局正确的行视图，而不是把被打散的旧视图塞回去。
+static void extractItemParts(id it, NSString **title, UIImage **glyph, id *handler) {
+    *title = itemTitle(it);
+    *glyph = nil;
+    *handler = nil;
+    if (!it) return;
+    Class cls = object_getClass(it);
+    while (cls && cls != [NSObject class]) {
+        unsigned int n = 0;
+        Ivar *ivs = class_copyIvarList(cls, &n);
+        for (unsigned int i = 0; i < n; i++) {
+            const char *tp = ivar_getTypeEncoding(ivs[i]);
+            if (!tp) continue;
+            if (tp[0] == '@') {
+                id v = object_getIvar(it, ivs[i]);
+                if (!v) continue;
+                if (tp[1] == '?') { if (!*handler) { *handler = v; } continue; }
+                if (!*glyph && [v isKindOfClass:[UIImage class]]) { *glyph = v; }
+            }
+        }
+        free(ivs);
+        cls = class_getSuperclass(cls);
+    }
+}
+
+static int rebuildRowsFromCache(id self) {
+    int made = 0;
+    for (id it in gCachedItems) {
+        NSString *title = nil; UIImage *glyph = nil; id handler = nil;
+        extractItemParts(it, &title, &glyph, &handler);
+        if (!title) continue;
+        if (!handler) {
+            MSILog("rebuild: no handler for %s, skip", [title UTF8String]);
+            continue;
+        }
+        ((void(*)(id, SEL, NSString *, UIImage *, id))objc_msgSend)(
+            self, sel_registerName("addActionWithTitle:glyph:handler:"), title, glyph, handler);
+        made++;
+    }
+    MSILog("rebuild: rows=%d", made);
+    return made;
+}
+
 static void ensureSleepFirst(id self, const char *tag) {
     if (!canTouchMenu(self)) { MSILog("%s: menu not ready, skip", tag); return; }
     if (sleepItemIn(self) == nil) { addSleepItem(self); }
@@ -586,7 +636,7 @@ static void swizzleWhenReady(void) {
                            dispatch_get_main_queue(), ^{ swizzleWhenReady(); });
             return;
         }
-        MSILog("=== MenuSleepInject 1.9.10 loaded ===");
+        MSILog("=== MenuSleepInject 1.9.11 loaded ===");
         dumpMethods(cls);
         dumpMethods(class_getSuperclass(cls));
         Class mcls = objc_getClass("CCRespring");
