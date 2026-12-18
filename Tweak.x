@@ -1,4 +1,4 @@
-// MenuSleepInject 1.9.11
+// MenuSleepInject 1.10.0
 //
 // 1.9.0 装上直接安全模式 —— 崩点几乎可以肯定是"在 populate 里把 _menuItemsContainer
 // 的既有行全部 removeArrangedSubview + removeFromSuperview"，在系统正跑动画/布局时
@@ -412,7 +412,7 @@ static void updateContentHeight(id self, const char *tag) {
     [v setNeedsLayout];
     [v layoutIfNeeded];
 
-    CGFloat top = c.frame.origin.y;
+    CGFloat top = 77.0;            // 菜单头部（标题区）固定高度，避免首次展开时容器还没布局导致 top=0
     CGFloat ch = c.frame.size.height;
     if (ch <= 1) return;
 
@@ -553,10 +553,6 @@ static void hw_viewWillAppear(id self, SEL _cmd, BOOL animated) {
         MSILog("viewWillAppear: items=%lu sleep=%d self=%p window=%p",
                (unsigned long)items.count, sleepItemIn(self) != nil, self,
                ((UIView *(*)(id, SEL))objc_msgSend)(self, @selector(view)).window);
-        if (items.count == 0) {
-            dumpObject(ivarValue(self, "_module"), "appear module");
-            dumpObject(self, "appear vc");
-        }
 
         if (items.count == 0 && canTouchMenu(self)) {
             if (restoreMenu(self)) { return; }
@@ -636,16 +632,11 @@ static void swizzleWhenReady(void) {
                            dispatch_get_main_queue(), ^{ swizzleWhenReady(); });
             return;
         }
-        MSILog("=== MenuSleepInject 1.9.11 loaded ===");
-        dumpMethods(cls);
-        dumpMethods(class_getSuperclass(cls));
-        Class mcls = objc_getClass("CCRespring");
-        if (mcls) { dumpMethods(mcls); dumpMethods(class_getSuperclass(mcls)); }
+        MSILog("=== MenuSleepInject 1.10.0 loaded ===");
         swizzleOwn(cls, sel_registerName("populateActions"), (IMP)hw_populate, (void **)&orig_populate);
         swizzleOwn(cls, @selector(viewWillAppear:), (IMP)hw_viewWillAppear, (void **)&orig_viewWillAppear);
         swizzleOwn(cls, @selector(viewDidAppear:), (IMP)hw_viewDidAppear, (void **)&orig_viewDidAppear);
         swizzleOwn(cls, @selector(viewDidDisappear:), (IMP)hw_viewDidDisappear, (void **)&orig_viewDidDisappear);
-        swizzleOwn(cls, @selector(presentViewController:animated:completion:), (IMP)hw_present, (void **)&orig_present);
     } @catch (id e) {}
 }
 
