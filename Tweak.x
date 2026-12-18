@@ -1,4 +1,4 @@
-// MenuSleepInject 1.9.1
+// MenuSleepInject 1.9.2
 //
 // 1.9.0 装上直接安全模式 —— 崩点几乎可以肯定是"在 populate 里把 _menuItemsContainer
 // 的既有行全部 removeArrangedSubview + removeFromSuperview"，在系统正跑动画/布局时
@@ -19,6 +19,11 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <CoreFoundation/CoreFoundation.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <time.h>
+#include <stdio.h>
+#include <string.h>
 
 static NSString *const kSleepTitle = @"休眠";
 
@@ -29,30 +34,26 @@ static void (*orig_viewDidDisappear)(id, SEL, BOOL);
 
 #pragma mark - 诊断日志
 
-static void MSILog(NSString *fmt, ...) {
-    @try {
-        va_list ap;
-        va_start(ap, fmt);
-        NSString *body = [[NSString alloc] initWithFormat:fmt arguments:ap];
-        va_end(ap);
+static void MSILog(const char *fmt, ...) {
+    char body[512];
+    va_list ap; va_start(ap, fmt);
+    vsnprintf(body, sizeof(body), fmt, ap);
+    va_end(ap);
 
-        NSString *line = [NSString stringWithFormat:@"[%@] %@\n",
-                          [NSDateFormatter localizedStringFromDate:[NSDate date]
-                                                         dateStyle:NSDateFormatterNoStyle
-                                                         timeStyle:NSDateFormatterMediumStyle], body];
-        NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
-        for (NSString *path in @[ @"/var/mobile/Library/Preferences/menusleepinject.log",
-                                  @"/tmp/menusleepinject.log" ]) {
-            NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
-            if (!fh) {
-                [[NSFileManager defaultManager] createFileAtPath:path contents:nil attributes:nil];
-                fh = [NSFileHandle fileHandleForWritingAtPath:path];
-            }
-            [fh seekToEndOfFile];
-            [fh writeData:data];
-            [fh closeFile];
-        }
-    } @catch (id e) {}
+    time_t t = time(NULL);
+    struct tm tmv;
+    localtime_r(&t, &tmv);
+    char line[600];
+    int n = snprintf(line, sizeof(line), "[%02d:%02d:%02d] %s\n",
+                     tmv.tm_hour, tmv.tm_min, tmv.tm_sec, body);
+    if (n <= 0) return;
+
+    const char *paths[2] = { "/var/mobile/Library/Preferences/menusleepinject.log",
+                             "/tmp/menusleepinject.log" };
+    for (int i = 0; i < 2; i++) {
+        int fd = open(paths[i], O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (fd >= 0) { write(fd, line, (size_t)n); close(fd); }
+    }
 }
 
 #pragma mark - 反射工具
@@ -203,7 +204,7 @@ static void hideSpinnerIn(UIView *view, int *hidden) {
 static void hideSpinner(id self) {
     int n = 0;
     hideSpinnerIn(((UIView *(*)(id, SEL))objc_msgSend)(self, @selector(view)), &n);
-    if (n) MSILog(@"spinner hidden x%d", n);
+    if (n) MSILog("spinner hidden x%d", n);
 }
 
 #pragma mark - 条目
@@ -225,7 +226,7 @@ static BOOL canTouchMenu(id self) {
 }
 
 static void ensureSleepFirst(id self, const char *tag) {
-    if (!canTouchMenu(self)) { MSILog(@"%s: menu not ready, skip", tag); return; }
+    if (!canTouchMenu(self)) { MSILog("%s: menu not ready, skip", tag); return; }
     if (sleepItemIn(self) == nil) { addSleepItem(self); }
     [UIView performWithoutAnimation:^{
         alignSleep(self);
@@ -242,13 +243,13 @@ static void hw_populate(id self, SEL _cmd) {
     @try {
         NSMutableArray *items = menuItems(self);
         if (!items || menuContainer(self) == nil) {
-            MSILog(@"populate: menu not ready -> orig only");
+            MSILog("populate: menu not ready -> orig only");
             if (orig_populate) { orig_populate(self, _cmd); }
             return;
         }
 
         if (items.count > 0) {
-            MSILog(@"populate: non-empty(%lu) -> no append", (unsigned long)items.count);
+            MSILog("populate: non-empty(%lu) -> no append", (unsigned long)items.count);
             ensureSleepFirst(self, "populate-nonempty");
             return;
         }
@@ -258,12 +259,12 @@ static void hw_populate(id self, SEL _cmd) {
         ensureSleepFirst(self, "populate-empty");
 
         UIStackView *c = menuContainer(self);
-        MSILog(@"populate: items=%lu views=%lu sleep=%d self=%p",
+        MSILog("populate: items=%lu views=%lu sleep=%d self=%p",
                (unsigned long)items.count,
                (unsigned long)(c ? c.arrangedSubviews.count : 0),
                sleepItemIn(self) != nil ? 1 : 0, self);
     } @catch (id e) {
-        MSILog(@"populate: exception %@", e);
+        MSILog("populate: exception %s", [[e description] UTF8String] ?: "?");
     }
 }
 
@@ -271,16 +272,16 @@ static void hw_viewWillAppear(id self, SEL _cmd, BOOL animated) {
     if (orig_viewWillAppear) { orig_viewWillAppear(self, _cmd, animated); }
     @try {
         NSMutableArray *items = menuItems(self);
-        MSILog(@"viewWillAppear: items=%lu sleep=%d self=%p",
+        MSILog("viewWillAppear: items=%lu sleep=%d self=%p",
                (unsigned long)items.count, sleepItemIn(self) != nil, self);
 
         if (items.count == 0 && canTouchMenu(self)) {
-            MSILog(@"viewWillAppear: empty -> populateActions");
+            MSILog("viewWillAppear: empty -> populateActions");
             ((void(*)(id, SEL))objc_msgSend)(self, sel_registerName("populateActions"));
             ensureSleepFirst(self, "viewWillAppear");
         }
     } @catch (id e) {
-        MSILog(@"viewWillAppear: exception %@", e);
+        MSILog("viewWillAppear: exception %s", [[e description] UTF8String] ?: "?");
     }
 }
 
@@ -288,7 +289,7 @@ static void hw_viewDidAppear(id self, SEL _cmd, BOOL animated) {
     if (orig_viewDidAppear) { orig_viewDidAppear(self, _cmd, animated); }
     @try {
         NSMutableArray *items = menuItems(self);
-        MSILog(@"viewDidAppear: items=%lu sleep=%d",
+        MSILog("viewDidAppear: items=%lu sleep=%d",
                (unsigned long)items.count, sleepItemIn(self) != nil);
         if (items.count == 0 && canTouchMenu(self)) {
             ((void(*)(id, SEL))objc_msgSend)(self, sel_registerName("populateActions"));
@@ -297,7 +298,7 @@ static void hw_viewDidAppear(id self, SEL _cmd, BOOL animated) {
             ensureSleepFirst(self, "viewDidAppear");
         }
     } @catch (id e) {
-        MSILog(@"viewDidAppear: exception %@", e);
+        MSILog("viewDidAppear: exception %s", [[e description] UTF8String] ?: "?");
     }
 }
 
@@ -305,7 +306,7 @@ static void hw_viewDidDisappear(id self, SEL _cmd, BOOL animated) {
     if (orig_viewDidDisappear) { orig_viewDidDisappear(self, _cmd, animated); }
     @try {
         NSMutableArray *items = menuItems(self);
-        MSILog(@"viewDidDisappear: items=%lu self=%p", (unsigned long)items.count, self);
+        MSILog("viewDidDisappear: items=%lu self=%p", (unsigned long)items.count, self);
     } @catch (id e) {}
 }
 
@@ -322,7 +323,7 @@ static BOOL classImplementsSelector(Class cls, SEL sel) {
 
 static void swizzleOwn(Class cls, SEL sel, IMP newImp, void **origOut) {
     Method m = class_getInstanceMethod(cls, sel);
-    if (!m) { MSILog(@"hook missing %s", sel_getName(sel)); return; }
+    if (!m) { MSILog("hook missing %s", sel_getName(sel)); return; }
     IMP inherited = method_getImplementation(m);
     if (origOut && *origOut == NULL) { *origOut = (void *)inherited; }
     if (classImplementsSelector(cls, sel)) {
@@ -330,7 +331,7 @@ static void swizzleOwn(Class cls, SEL sel, IMP newImp, void **origOut) {
     } else {
         class_addMethod(cls, sel, newImp, method_getTypeEncoding(m));
     }
-    MSILog(@"hooked %s", sel_getName(sel));
+    MSILog("hooked %s", sel_getName(sel));
 }
 
 static void swizzleWhenReady(void) {
@@ -338,12 +339,12 @@ static void swizzleWhenReady(void) {
         static int retries = 0;
         Class cls = objc_getClass("CCRespringCCUIMenuModuleViewController");
         if (!cls) {
-            if (++retries > 40) { MSILog(@"class not found, give up"); return; }
+            if (++retries > 40) { MSILog("class not found, give up"); return; }
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{ swizzleWhenReady(); });
             return;
         }
-        MSILog(@"=== MenuSleepInject 1.9.1 loaded ===");
+        MSILog("=== MenuSleepInject 1.9.2 loaded ===");
         swizzleOwn(cls, sel_registerName("populateActions"), (IMP)hw_populate, (void **)&orig_populate);
         swizzleOwn(cls, @selector(viewWillAppear:), (IMP)hw_viewWillAppear, (void **)&orig_viewWillAppear);
         swizzleOwn(cls, @selector(viewDidAppear:), (IMP)hw_viewDidAppear, (void **)&orig_viewDidAppear);
