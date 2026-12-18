@@ -1,8 +1,8 @@
-// MenuSleepInject 1.0（最终整理版）
+// MenuSleepInject 1.0
 //
 // 作用：在 CCRespring 的「快捷电源」菜单里，把「休眠」固定在第一行（走 Reverie 休眠链路）。
 //
-// ── 框架行为（全部经真机日志实证，别再试错）─────────────────────────────
+// ── 框架行为（经真机日志实证，别再试错）───────────────────────────────
 // 1. 原 -populateActions 是「追加」语义，不清空：清单非空时再调会叠成 13 条。
 // 2. 但它对同一个内容页实例只真正建一次那 6 条原生条目，之后调用只返回 0 条 ——
 //    所以菜单被清空后不能靠再调它恢复，只能用缓存重建。
@@ -13,62 +13,30 @@
 // 6. 旧行视图不能塞回 UIStackView：移除时布局已打散，塞回是空壳。正确做法是用缓存条目
 //    重建行：title / handler 取条目对象；图标先取条目的 UIImage，取不到再从缓存行视图的
 //    UIImageView 取 —— glyph 为 nil 时框架走"无图标版式"，文字会居中。
-// 7. 两条死路：把模块 _contentViewController 置 nil（模块不再建内容页，只剩占位胶囊）；
+// 7. 首次建条只有 populate 那一层能做：另两个时机若先塞休眠再转发 populateActions，
+//    转发进来时清单已非空，会被"非空不追加"的保护挡住，原生 6 条建不出来。
+// 8. 两条死路：把模块 _contentViewController 置 nil（模块不再建内容页，只剩占位胶囊）；
 //    给模块换新内容页实例（控制中心不认，新实例永远不 viewWillAppear）。
-// 8. 本地 Linux 工具链编出的 arm64e dylib ABI 不兼容，装上必 SIGBUS。出包只能走 macOS CI。
+// 9. 本地 Linux 工具链编出的 arm64e dylib ABI 不兼容，装上必 SIGBUS。出包只能走 macOS CI。
 //
-// ── 本版优化（纯等价，不改行为）───────────────────────────────────────
-// · 反射从"遍历全部 ivar"改为 class_getInstanceVariable 直取（自带父类查找）
-// · 行数据（title / glyph / handler）在 cacheMenu 时一次性抽取成 C 数组，
-//   每次展开重建只做 addAction，不再重复反射 7 个条目
-// · 三处"空清单"分支的重复代码收敛到 ensureMenu()
-//
-// 诊断日志：/var/mobile/Library/Preferences/menusleepinject.log 与 /tmp/menusleepinject.log
+// 结构：populate / viewWillAppear / viewDidAppear / viewDidDisappear 四个 hook，
+//       逻辑统一走 ensureMenu()，空清单时用首次缓存的整套条目重建。
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <CoreFoundation/CoreFoundation.h>
-#include <unistd.h>
-#include <fcntl.h>
-#include <time.h>
-#include <stdio.h>
-#include <string.h>
 #include <math.h>
 
 static NSString *const kSleepTitle = @"休眠";
 static const CGFloat kHeaderHeight = 77.0;   // 菜单头部（标题区）固定高度
-enum { kFullItemCount = 7 };                 // 休眠 + 原生 6 条（数组长度要用编译期常量）
+enum { kFullItemCount = 7 };                 // 休眠 + 原生 6 条
 
 static void (*orig_populate)(id, SEL);
 static void (*orig_viewWillAppear)(id, SEL, BOOL);
 static void (*orig_viewDidAppear)(id, SEL, BOOL);
 static void (*orig_viewDidDisappear)(id, SEL, BOOL);
-
-#pragma mark - 诊断日志（纯 POSIX，加载路径不碰 Foundation 对象）
-
-static void MSILog(const char *fmt, ...) {
-    char body[512];
-    va_list ap; va_start(ap, fmt);
-    vsnprintf(body, sizeof(body), fmt, ap);
-    va_end(ap);
-
-    time_t t = time(NULL);
-    struct tm tmv;
-    localtime_r(&t, &tmv);
-    char line[600];
-    int n = snprintf(line, sizeof(line), "[%02d:%02d:%02d] %s\n",
-                     tmv.tm_hour, tmv.tm_min, tmv.tm_sec, body);
-    if (n <= 0) return;
-
-    static const char *paths[2] = { "/var/mobile/Library/Preferences/menusleepinject.log",
-                                    "/tmp/menusleepinject.log" };
-    for (int i = 0; i < 2; i++) {
-        int fd = open(paths[i], O_WRONLY | O_CREAT | O_APPEND, 0644);
-        if (fd >= 0) { write(fd, line, (size_t)n); close(fd); }
-    }
-}
 
 #pragma mark - 反射工具（class_getInstanceVariable 自身会向父类查找）
 
@@ -188,7 +156,6 @@ static void cacheMenu(id self) {
         if (row.title && row.handler) { gRows[gRowCount++] = row; }
     }
     gCachedViews = [c.arrangedSubviews copy];
-    MSILog("cache: items=%lu views=%lu rows=%d", (unsigned long)ic, (unsigned long)vc, gRowCount);
 }
 
 #pragma mark - 首行对齐 / 分隔线 / 转圈 / 高度
@@ -235,28 +202,25 @@ static void revealSeparators(id self) {
     }
 }
 
-static void hideSpinnerIn(UIView *view, int *hidden) {
+// 占位转圈是控制中心的，留着就会一直转
+static void hideSpinnerIn(UIView *view) {
     if (!view) return;
     for (UIView *v in view.subviews) {
         if ([v isKindOfClass:[UIActivityIndicatorView class]]) {
-            UIActivityIndicatorView *sp = (UIActivityIndicatorView *)v;
-            [sp stopAnimating];
-            sp.hidden = YES;
-            (*hidden)++;
+            [(UIActivityIndicatorView *)v stopAnimating];
+            v.hidden = YES;
             continue;
         }
-        hideSpinnerIn(v, hidden);
+        hideSpinnerIn(v);
     }
 }
 
 static void hideSpinner(id self) {
-    int n = 0;
-    hideSpinnerIn(((UIView *(*)(id, SEL))objc_msgSend)(self, @selector(view)), &n);
-    if (n) MSILog("spinner hidden x%d", n);
+    hideSpinnerIn(((UIView *(*)(id, SEL))objc_msgSend)(self, @selector(view)));
 }
 
 // _visibleMenuItems 决定控制中心按几行算展开高度；为 0 时胶囊只剩头部高度
-static void syncVisibleMenuItems(id self, const char *tag) {
+static void syncVisibleMenuItems(id self) {
     NSMutableArray *items = menuItems(self);
     if (!items) return;
 
@@ -266,13 +230,11 @@ static void syncVisibleMenuItems(id self, const char *tag) {
     double *p = (double *)((char *)(__bridge void *)self + ivar_getOffset(iv));
     if (!p) return;
 
-    double cur = *p, want = (double)items.count;
-    if (fabs(cur - want) < 0.01) return;
-    *p = want;
-    MSILog("%s: visibleMenuItems %.0f -> %.0f", tag, cur, want);
+    double want = (double)items.count;
+    if (fabs(*p - want) >= 0.01) { *p = want; }
 }
 
-static void updateContentHeight(id self, const char *tag) {
+static void updateContentHeight(id self) {
     UIStackView *c = menuContainer(self);
     if (!c || c.frame.size.height <= 1) return;
 
@@ -284,7 +246,6 @@ static void updateContentHeight(id self, const char *tag) {
                                             CGSizeMake(cur.width, want));
     SEL upd = sel_registerName("setNeedsUpdateOfPreferredContentSize");
     if ([self respondsToSelector:upd]) { ((void(*)(id, SEL))objc_msgSend)(self, upd); }
-    MSILog("%s: height %.1f -> %.1f", tag, cur.height, want);
 }
 
 #pragma mark - 加条目
@@ -303,10 +264,10 @@ static void addSleepItem(id self) {
 }
 
 // 补「休眠」并保证在第一行（不产生重复条目）
-static void ensureSleepFirst(id self, const char *tag) {
-    if (!menuReady(self)) { MSILog("%s: menu not ready, skip", tag); return; }
+static void ensureSleepFirst(id self) {
+    if (!menuReady(self)) return;
     if (sleepItemIn(self) == nil) { addSleepItem(self); }
-    syncVisibleMenuItems(self, tag);
+    syncVisibleMenuItems(self);
     [UIView performWithoutAnimation:^{
         alignSleep(self);
         revealSeparators(self);
@@ -316,8 +277,8 @@ static void ensureSleepFirst(id self, const char *tag) {
 
 #pragma mark - 从缓存重建（清单被控制中心清空时走这里）
 
-static int rebuildRowsFromCache(id self) {
-    int made = 0;
+static BOOL rebuildRowsFromCache(id self) {
+    if (gRowCount <= 0) return NO;
     for (int i = 0; i < gRowCount; i++) {
         MSIRow row = gRows[i];
         UIImage *glyph = row.glyph;
@@ -325,10 +286,8 @@ static int rebuildRowsFromCache(id self) {
             glyph = glyphInView(gCachedViews[i]);   // glyph 为 nil 会走无图标版式（文字居中）
         }
         addAction(self, row.title, glyph, row.handler);
-        made++;
     }
-    MSILog("rebuild: rows=%d", made);
-    return made;
+    return YES;
 }
 
 static BOOL restoreMenu(id self) {
@@ -336,25 +295,22 @@ static BOOL restoreMenu(id self) {
     UIStackView *c = menuContainer(self);
     if (!items || !c || gRowCount == 0) return NO;
     if (items.count > 0 || c.arrangedSubviews.count > 0) return NO;   // 只在真正空的时候还原
-    if (rebuildRowsFromCache(self) <= 0) return NO;
+    if (!rebuildRowsFromCache(self)) return NO;
 
-    syncVisibleMenuItems(self, "restore");
+    syncVisibleMenuItems(self);
     [UIView performWithoutAnimation:^{
         alignSleep(self);
         revealSeparators(self);
-        updateContentHeight(self, "restore");
+        updateContentHeight(self);
     }];
     [c setNeedsLayout];
     hideSpinner(self);
-    MSILog("restore: items=%lu views=%lu",
-           (unsigned long)items.count, (unsigned long)c.arrangedSubviews.count);
     return YES;
 }
 
-// 三个时机共用的处理：非空只补休眠，空清单先缓存重建，最后交回"首次建条"的路径。
-// 注意：只有在 populate 自身这一层才加休眠 —— 另两个时机若先加休眠再转发 populateActions，
-// 转发进来时清单已非空，populate 的防重复逻辑会拒绝追加，原生 6 条就建不出来。
-static void ensureMenu(id self, const char *tag, BOOL inPopulate, void (*orig)(id, SEL), SEL _cmd) {
+// 三个时机共用：非空只补休眠，空清单先缓存重建，其余交回"首次建条"的路径。
+// inPopulate 表示当前就在 populate 这一层（首次建条只能由它做）。
+static void ensureMenu(id self, BOOL inPopulate, void (*orig)(id, SEL), SEL _cmd) {
     NSMutableArray *items = menuItems(self);
     if (!items || menuContainer(self) == nil) {
         if (orig) { orig(self, _cmd); }
@@ -362,7 +318,7 @@ static void ensureMenu(id self, const char *tag, BOOL inPopulate, void (*orig)(i
     }
 
     if (items.count > 0) {
-        ensureSleepFirst(self, tag);   // 原实现会再追加 6 条叠成 13 条 —— 绝不追加
+        ensureSleepFirst(self);   // 原实现会再追加 6 条叠成 13 条 —— 绝不追加
         cacheMenu(self);
         return;
     }
@@ -370,11 +326,11 @@ static void ensureMenu(id self, const char *tag, BOOL inPopulate, void (*orig)(i
     // 空清单：先用缓存整套重建（同一实例原实现只建一次，再调只返回 0 条）
     if (restoreMenu(self)) { return; }
 
-    // 真正的首次
     if (inPopulate) {
-        addSleepItem(self);          // 先加休眠，再让原实现追加 6 条 → 7 条、休眠第一行
+        // 真正的首次：先加休眠，再让原实现追加 6 条 → 7 条、休眠第一行
+        addSleepItem(self);
         if (orig) { orig(self, _cmd); }
-        ensureSleepFirst(self, tag);
+        ensureSleepFirst(self);
         cacheMenu(self);
     } else {
         // 原样转发给 populate（休眠由它加），自己不要再加，否则会把首次建条挡掉
@@ -386,34 +342,23 @@ static void ensureMenu(id self, const char *tag, BOOL inPopulate, void (*orig)(i
 
 static void hw_populate(id self, SEL _cmd) {
     @try {
-        ensureMenu(self, "populate", YES, orig_populate, _cmd);
-        MSILog("populate: items=%lu views=%lu sleep=%d",
-               (unsigned long)menuItems(self).count,
-               (unsigned long)menuContainer(self).arrangedSubviews.count,
-               sleepItemIn(self) != nil ? 1 : 0);
-    } @catch (id e) {
-        MSILog("populate: exception %s", [[e description] UTF8String] ?: "?");
-    }
+        ensureMenu(self, YES, orig_populate, _cmd);
+    } @catch (id e) {}
 }
 
 static void hw_viewWillAppear(id self, SEL _cmd, BOOL animated) {
     if (orig_viewWillAppear) { orig_viewWillAppear(self, _cmd, animated); }
     @try {
-        MSILog("viewWillAppear: items=%lu", (unsigned long)menuItems(self).count);
-        ensureMenu(self, "viewWillAppear", NO, NULL, _cmd);
-    } @catch (id e) {
-        MSILog("viewWillAppear: exception %s", [[e description] UTF8String] ?: "?");
-    }
+        ensureMenu(self, NO, NULL, _cmd);
+    } @catch (id e) {}
 }
 
 static void hw_viewDidAppear(id self, SEL _cmd, BOOL animated) {
     if (orig_viewDidAppear) { orig_viewDidAppear(self, _cmd, animated); }
     @try {
-        ensureMenu(self, "viewDidAppear", NO, NULL, _cmd);
+        ensureMenu(self, NO, NULL, _cmd);
         cacheMenu(self);
-    } @catch (id e) {
-        MSILog("viewDidAppear: exception %s", [[e description] UTF8String] ?: "?");
-    }
+    } @catch (id e) {}
 }
 
 static void hw_viewDidDisappear(id self, SEL _cmd, BOOL animated) {
@@ -438,7 +383,7 @@ static BOOL classImplementsSelector(Class cls, SEL sel) {
 
 static void swizzleOwn(Class cls, SEL sel, IMP newImp, void **origOut) {
     Method m = class_getInstanceMethod(cls, sel);
-    if (!m) { MSILog("hook missing %s", sel_getName(sel)); return; }
+    if (!m) return;
     if (origOut && *origOut == NULL) { *origOut = (void *)method_getImplementation(m); }
     if (classImplementsSelector(cls, sel)) {
         method_setImplementation(m, newImp);
@@ -452,12 +397,11 @@ static void swizzleWhenReady(void) {
         static int retries = 0;
         Class cls = objc_getClass("CCRespringCCUIMenuModuleViewController");
         if (!cls) {
-            if (++retries > 40) { MSILog("class not found, give up"); return; }
+            if (++retries > 40) { return; }   // 等 20 秒仍无此类就放弃
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{ swizzleWhenReady(); });
             return;
         }
-        MSILog("=== MenuSleepInject 1.0 loaded ===");
         swizzleOwn(cls, sel_registerName("populateActions"), (IMP)hw_populate, (void **)&orig_populate);
         swizzleOwn(cls, @selector(viewWillAppear:), (IMP)hw_viewWillAppear, (void **)&orig_viewWillAppear);
         swizzleOwn(cls, @selector(viewDidAppear:), (IMP)hw_viewDidAppear, (void **)&orig_viewDidAppear);
