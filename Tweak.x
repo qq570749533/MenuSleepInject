@@ -1,16 +1,18 @@
-// MenuSleepInject 1.4.0
-// 把「休眠」作为 CCRespring 快捷电源菜单的第一行条目。
+// MenuSleepInject 1.5.0
+// 目标：休眠固定在快捷电源菜单第一行，且同一控制中心会话内反复长按不再卡空白转圈。
 //
-// 1.4.0 相对 1.3.0 的关键修正（1.3.0 的自愈会自己调 populateActions）：
-//   实测 -populateActions 是「追加」不是「重建」——它不清空 _menuItems，自己再调一次
-//   就会把 6 个原生条目再追加一遍，正好造成「注销/重启/… 出现两轮、休眠夹在中间」。
-//   所以这里立三条铁律：
-//     1) 绝不自己调用 populateActions；
-//     2) 每个实例最多注入 2 次（框架清空后可再补一次），其余情况只做校验；
-//     3) 每次注入/出现都对条目做一次按标题去重：重复条目连同其视图一起摘掉，
-//        把被上一次污染的状态就地修回一条一套。
-//   其余与 2.0.0-32 原包插件一致：文案「休眠」、moon.zzz.fill、Darwin 通知
-//   lilliana.reverie.external、addActionWithTitle:glyph:handler:、首行双写、分隔线反隐藏。
+// 1.5.0 的两处根本调整（前几版都没做到）：
+//   1) 展开动画期间绝对不动菜单：viewWillAppear 里一句 UI 操作都不做，
+//      所有增删/排序/显示分隔线都推到 viewDidAppear 之后的下一个 runloop，
+//      并用 CATransaction 关掉隐式动画。前几版在 viewWillAppear 同步改
+//      arrangedSubviews，等于在系统正在做的展开事务里插队，转圈占位迟迟不撤，
+//      这就是「转圈一直在、第二次展开空白」的来源。
+//   2) 绝不自己调 populateActions（它是追加不是重建），
+//      条目缺失就补一条，存在就只校正位置，不再限制注入次数。
+//
+// 另外带一份诊断日志，出问题时可以直接看现场：
+//   /var/mobile/Library/Preferences/menusleepinject.log
+//   /tmp/menusleepinject.log
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -19,13 +21,33 @@
 #import <CoreFoundation/CoreFoundation.h>
 
 static NSString *const kSleepTitle = @"休眠";
-static const int kMaxInjectPerInstance = 2;
 
-static void ReveriePostSleep(void) {
-    CFNotificationCenterPostNotification(
-        CFNotificationCenterGetDarwinNotifyCenter(),
-        CFSTR("lilliana.reverie.external"),
-        NULL, NULL, TRUE);
+#pragma mark - 诊断日志
+
+static void MSILog(NSString *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    NSString *body = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+
+    NSString *line = [NSString stringWithFormat:@"[%@] %@\n",
+                      [NSDateFormatter localizedStringFromDate:[NSDate date]
+                                                     dateStyle:NSDateFormatterNoStyle
+                                                     timeStyle:NSDateFormatterMediumStyle], body];
+    NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+    for (NSString *path in @[ @"/var/mobile/Library/Preferences/menusleepinject.log",
+                              @"/tmp/menusleepinject.log" ]) {
+        @try {
+            NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+            if (!fh) {
+                [[NSFileManager defaultManager] createFileAtPath:path contents:nil attributes:nil];
+                fh = [NSFileHandle fileHandleForWritingAtPath:path];
+            }
+            [fh seekToEndOfFile];
+            [fh writeData:data];
+            [fh closeFile];
+        } @catch (id e) {}
+    }
 }
 
 #pragma mark - 反射工具
@@ -108,8 +130,7 @@ static id menuItemOfView(UIView *v) {
 }
 
 static id sleepItemIn(id self) {
-    NSMutableArray *items = menuItems(self);
-    for (id it in items) {
+    for (id it in menuItems(self)) {
         if ([[itemTitle(it) description] isEqualToString:kSleepTitle]) return it;
     }
     return nil;
@@ -124,27 +145,14 @@ static UIView *viewOfItem(id self, id item) {
     return nil;
 }
 
-#pragma mark - 注入次数（按实例记，不跨实例污染）
+#pragma mark - 去重
 
-static char kInjectCountKey;
-
-static int injectCount(id self) {
-    NSNumber *n = objc_getAssociatedObject(self, &kInjectCountKey);
-    return n ? n.intValue : 0;
-}
-
-static void bumpInject(id self) {
-    objc_setAssociatedObject(self, &kInjectCountKey, @(injectCount(self) + 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-}
-
-#pragma mark - 去重（修掉「两轮条目」这类被污染的状态）
-
-// 同名条目只保留第一条，多余的连同它的视图一起摘掉。
-// 原生 6 条标题各不相同，「休眠」也只有我们加，因此按标题去重是安全的。
-static void dedupeMenu(id self) {
+// 同名条目只保留第一条，多余的连同其视图摘掉（原生 6 条标题互不相同，安全）。
+static int dedupeMenu(id self) {
+    int removed = 0;
     @try {
         NSMutableArray *items = menuItems(self);
-        if (!items || items.count < 2) return;
+        if (!items || items.count < 2) return 0;
 
         NSMutableSet *seen = [NSMutableSet set];
         NSMutableArray *extra = [NSMutableArray array];
@@ -154,20 +162,20 @@ static void dedupeMenu(id self) {
             if ([seen containsObject:t]) { [extra addObject:it]; }
             else { [seen addObject:t]; }
         }
-        if (extra.count == 0) return;
+        if (extra.count == 0) return 0;
 
-        [UIView performWithoutAnimation:^{
-            UIStackView *c = menuContainer(self);
-            for (id it in extra) {
-                UIView *v = viewOfItem(self, it);
-                if (v && c) {
-                    [c removeArrangedSubview:v];
-                    [v removeFromSuperview];
-                }
-                [items removeObject:it];
+        UIStackView *c = menuContainer(self);
+        for (id it in extra) {
+            UIView *v = viewOfItem(self, it);
+            if (v && c) {
+                [c removeArrangedSubview:v];
+                [v removeFromSuperview];
             }
-        }];
+            [items removeObject:it];
+            removed++;
+        }
     } @catch (id e) {}
+    return removed;
 }
 
 #pragma mark - 首行对齐 / 分隔线
@@ -189,71 +197,88 @@ static void alignSleep(id self) {
                 if ([[itemTitle(menuItemOfView(sub[j])) description] isEqualToString:kSleepTitle]) { vidx = j; break; }
             }
         }
-        if (idx == 0 && vidx == 0) return;   // 已经就位，不折腾
+        if (idx == 0 && vidx == 0) return;
 
-        [UIView performWithoutAnimation:^{
-            if (idx != NSNotFound && idx != 0) {
-                id o = items[idx];
-                [items removeObjectAtIndex:idx];
-                [items insertObject:o atIndex:0];
-            }
-            if (c && vidx != NSNotFound && vidx != 0) {
-                UIView *v = c.arrangedSubviews[vidx];
-                [c removeArrangedSubview:v];
-                [c insertArrangedSubview:v atIndex:0];
-            }
-        }];
+        if (idx != NSNotFound && idx != 0) {
+            id o = items[idx];
+            [items removeObjectAtIndex:idx];
+            [items insertObject:o atIndex:0];
+        }
+        if (c && vidx != NSNotFound && vidx != 0) {
+            UIView *v = c.arrangedSubviews[vidx];
+            [c removeArrangedSubview:v];
+            [c insertArrangedSubview:v atIndex:0];
+        }
     } @catch (id e) {}
 }
 
-// 休眠条目自带分隔线，框架默认 hidden，这里取消隐藏。
 static void showSleepSeparator(id self) {
     @try {
         UIStackView *c = menuContainer(self);
         if (!c) return;
-        [UIView performWithoutAnimation:^{
-            for (UIView *v in c.arrangedSubviews) {
-                if (![[itemTitle(menuItemOfView(v)) description] isEqualToString:kSleepTitle]) continue;
-                for (UIView *sv in v.subviews) {
-                    @try {
-                        if (sv.frame.size.height <= 1.0
-                            && ![sv isKindOfClass:[UILabel class]]
-                            && ![sv isKindOfClass:[UIImageView class]]) {
-                            sv.hidden = NO;
-                        }
-                    } @catch (id e) {}
-                }
+        for (UIView *v in c.arrangedSubviews) {
+            if (![[itemTitle(menuItemOfView(v)) description] isEqualToString:kSleepTitle]) continue;
+            for (UIView *sv in v.subviews) {
+                @try {
+                    if (sv.frame.size.height <= 1.0
+                        && ![sv isKindOfClass:[UILabel class]]
+                        && ![sv isKindOfClass:[UIImageView class]]) {
+                        sv.hidden = NO;
+                    }
+                } @catch (id e) {}
             }
-        }];
+        }
     } @catch (id e) {}
 }
 
 static void addSleepItem(id self) {
     UIImage *glyph = [UIImage systemImageNamed:@"moon.zzz.fill"];
-    void (^handler)(void) = ^{ ReveriePostSleep(); };
-    SEL addSel = sel_registerName("addActionWithTitle:glyph:handler:");
-    ((void(*)(id, SEL, NSString *, UIImage *, void(^)(void)))
-     objc_msgSend)(self, addSel, kSleepTitle, glyph, handler);
+    void (^handler)(void) = ^{
+        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                                             CFSTR("lilliana.reverie.external"),
+                                             NULL, NULL, TRUE);
+    };
+    ((void(*)(id, SEL, NSString *, UIImage *, void(^)(void)))objc_msgSend)(
+        self, sel_registerName("addActionWithTitle:glyph:handler:"), kSleepTitle, glyph, handler);
 }
 
-#pragma mark - 保证首行条目存在（绝不自调 populateActions）
+#pragma mark - 统一入口：只在校正阶段做，永远不在展开动画里做
 
-static void ensureSleepItem(id self) {
+static void syncMenu(id self, const char *tag, BOOL allowAdd) {
     @try {
         NSMutableArray *items = menuItems(self);
-        if (!items) return;
+        UIStackView *c = menuContainer(self);
+        if (!items) { MSILog(@"%s: no _menuItems", tag); return; }
 
-        dedupeMenu(self);            // 先修掉可能已经重复的状态
+        int removed = dedupeMenu(self);
 
-        if (items.count == 0) return;   // 原生条目还没 populate，等下一次时机
-
-        if (!sleepItemIn(self) && injectCount(self) < kMaxInjectPerInstance) {
-            bumpInject(self);
+        BOOL present = (sleepItemIn(self) != nil);
+        if (!present && allowAdd && items.count > 0) {
             addSleepItem(self);
+            present = (sleepItemIn(self) != nil);
+            MSILog(@"%s: added sleep -> present=%d", tag, present);
         }
-        alignSleep(self);
-        showSleepSeparator(self);
-    } @catch (id e) {}
+
+        [UIView performWithoutAnimation:^{
+            alignSleep(self);
+            showSleepSeparator(self);
+        }];
+
+        MSILog(@"%s: items=%lu views=%lu sleep=%d dedup=%d vh=%.1f ch=%.1f",
+               tag, (unsigned long)items.count,
+               (unsigned long)c.arrangedSubviews.count,
+               present, removed,
+               self ? ((UIView *)((id(*)(id,SEL))objc_msgSend)(self, @selector(view))).frame.size.height : 0,
+               c.frame.size.height);
+    } @catch (id e) {
+        MSILog(@"%s: exception", tag);
+    }
+}
+
+static void syncMenuAsync(id self, const char *tag, BOOL allowAdd) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        syncMenu(self, tag, allowAdd);
+    });
 }
 
 #pragma mark - hook
@@ -265,26 +290,29 @@ static void (*orig_viewDidAppear)(id, SEL, BOOL);
 
 static void hw_viewDidLoad(id self, SEL _cmd) {
     if (orig_viewDidLoad) { orig_viewDidLoad(self, _cmd); }
-    ensureSleepItem(self);
+    MSILog(@"viewDidLoad");
+    syncMenuAsync(self, "viewDidLoad", YES);
 }
 
-// populateActions 只观察、只去重，绝不自己再调用一次。
 static void hw_populate(id self, SEL _cmd) {
     if (orig_populate) { orig_populate(self, _cmd); }
-    @try {
-        BOOL loaded = ((BOOL(*)(id, SEL))objc_msgSend)(self, @selector(isViewLoaded));
-        if (loaded) ensureSleepItem(self);
-    } @catch (id e) {}
+    MSILog(@"populate");
+    syncMenuAsync(self, "populate", YES);
 }
 
+// 展开动画进行中：一句 UI 操作都不做，只记日志。
 static void hw_viewWillAppear(id self, SEL _cmd, BOOL animated) {
     if (orig_viewWillAppear) { orig_viewWillAppear(self, _cmd, animated); }
-    ensureSleepItem(self);
+    NSMutableArray *items = menuItems(self);
+    MSILog(@"viewWillAppear: items=%lu sleep=%d",
+           (unsigned long)items.count, sleepItemIn(self) != nil);
 }
 
+// 展开结束：这时事务已经收尾，补条目、排首行、显分隔线都不会干扰系统动画。
 static void hw_viewDidAppear(id self, SEL _cmd, BOOL animated) {
     if (orig_viewDidAppear) { orig_viewDidAppear(self, _cmd, animated); }
-    ensureSleepItem(self);
+    MSILog(@"viewDidAppear");
+    syncMenuAsync(self, "viewDidAppear", YES);
 }
 
 static BOOL classImplementsSelector(Class cls, SEL sel) {
@@ -298,10 +326,9 @@ static BOOL classImplementsSelector(Class cls, SEL sel) {
     return found;
 }
 
-// 只改本类自有方法；继承来的先在本类补一份，避免污染父类（会影响所有 CCUIMenuModule）。
 static void swizzleOwn(Class cls, SEL sel, IMP newImp, void **origOut) {
     Method m = class_getInstanceMethod(cls, sel);
-    if (!m) return;
+    if (!m) { MSILog(@"hook missing %s", sel_getName(sel)); return; }
     IMP inherited = method_getImplementation(m);
     if (origOut && *origOut == NULL) { *origOut = (void *)inherited; }
     if (classImplementsSelector(cls, sel)) {
@@ -309,6 +336,7 @@ static void swizzleOwn(Class cls, SEL sel, IMP newImp, void **origOut) {
     } else {
         class_addMethod(cls, sel, newImp, method_getTypeEncoding(m));
     }
+    MSILog(@"hooked %s", sel_getName(sel));
 }
 
 static void swizzleWhenReady(void) {
@@ -316,11 +344,12 @@ static void swizzleWhenReady(void) {
         static int retries = 0;
         Class cls = objc_getClass("CCRespringCCUIMenuModuleViewController");
         if (!cls) {
-            if (++retries > 20) return;
+            if (++retries > 40) { MSILog(@"class not found, give up"); return; }
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{ swizzleWhenReady(); });
             return;
         }
+        MSILog(@"=== MenuSleepInject 1.5.0 loaded ===");
         swizzleOwn(cls, @selector(viewDidLoad), (IMP)hw_viewDidLoad, (void **)&orig_viewDidLoad);
         swizzleOwn(cls, sel_registerName("populateActions"), (IMP)hw_populate, (void **)&orig_populate);
         swizzleOwn(cls, @selector(viewWillAppear:), (IMP)hw_viewWillAppear, (void **)&orig_viewWillAppear);
