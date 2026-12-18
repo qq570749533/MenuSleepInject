@@ -1,18 +1,27 @@
-// MenuSleepInject 1.5.0
-// 目标：休眠固定在快捷电源菜单第一行，且同一控制中心会话内反复长按不再卡空白转圈。
+// MenuSleepInject 1.6.0
 //
-// 1.5.0 的两处根本调整（前几版都没做到）：
-//   1) 展开动画期间绝对不动菜单：viewWillAppear 里一句 UI 操作都不做，
-//      所有增删/排序/显示分隔线都推到 viewDidAppear 之后的下一个 runloop，
-//      并用 CATransaction 关掉隐式动画。前几版在 viewWillAppear 同步改
-//      arrangedSubviews，等于在系统正在做的展开事务里插队，转圈占位迟迟不撤，
-//      这就是「转圈一直在、第二次展开空白」的来源。
-//   2) 绝不自己调 populateActions（它是追加不是重建），
-//      条目缺失就补一条，存在就只校正位置，不再限制注入次数。
+// 1.5.0 日志给出的关键事实（同一实例，按时间）：
+//   viewDidLoad       items=0  views=0  vh=77
+//   viewWillAppear    items=0
+//   viewDidAppear     items=0  views=0  vh=77     ← 这里就上屏了，所以是空白胶囊
+//   populate（之后）  items=7  views=7  vh=433    ← 补跑之后完全正常
+// 也就是说：空白不是"条目被清空"，而是这一份实例的 populateActions 压根没在
+// 上屏前跑过。它什么时候跑、跑不跑，由 ControlCenter 内部决定，我们控制不了。
 //
-// 另外带一份诊断日志，出问题时可以直接看现场：
-//   /var/mobile/Library/Preferences/menusleepinject.log
-//   /tmp/menusleepinject.log
+// 于是 1.6.0 的修法：
+//   1) viewDidAppear 发现 items==0（即上屏时清单是空的）→ 延迟 0.12s 补跑一次
+//      populateActions，再补休眠、排首行。因为此时清单必为空，追加不会重复；
+//      万一系统随后又跑一次 populate 造成两轮，末尾的 dedupe 会立刻清回去。
+//      （1.3.0 也被这句话坑过——那时是无条件在 viewWillAppear 里补跑，
+//       系统自己的 populate 紧跟着再来一遍，才有"条目两轮"。）
+//   2) 每个实例最多补跑 2 次，且只在 items==0 时补，绝不在有内容时调用。
+//   3) 展开动画期间零 UI 操作（沿用 1.5.0）。
+//   4) 条目就绪后把模块头部那个转圈（UI 里的 UIActivityIndicatorView）停掉并隐藏，
+//      CCRespring 自己的二进制里没有任何指示器类，这是控制中心占位视图留下的。
+//   5) 分隔线：对每一行都做一次"细线取消隐藏"，不只针对休眠——第一行的分隔线
+//      实际画在下一行的顶部，只处理自己那一行会漏。
+//
+// 诊断日志：/var/mobile/Library/Preferences/menusleepinject.log 与 /tmp/menusleepinject.log
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -21,6 +30,7 @@
 #import <CoreFoundation/CoreFoundation.h>
 
 static NSString *const kSleepTitle = @"休眠";
+static const int kMaxRescue = 2;
 
 #pragma mark - 诊断日志
 
@@ -147,7 +157,6 @@ static UIView *viewOfItem(id self, id item) {
 
 #pragma mark - 去重
 
-// 同名条目只保留第一条，多余的连同其视图摘掉（原生 6 条标题互不相同，安全）。
 static int dedupeMenu(id self) {
     int removed = 0;
     @try {
@@ -178,7 +187,7 @@ static int dedupeMenu(id self) {
     return removed;
 }
 
-#pragma mark - 首行对齐 / 分隔线
+#pragma mark - 首行对齐 / 分隔线 / 转圈
 
 static void alignSleep(id self) {
     @try {
@@ -212,17 +221,19 @@ static void alignSleep(id self) {
     } @catch (id e) {}
 }
 
-static void showSleepSeparator(id self) {
+// 每一行都过一遍：细横线（高度<=1pt）取消隐藏。
+// 分隔线画在“下一个条目”的顶部，只处理休眠自己那行会漏掉它下面那条。
+static void revealSeparators(id self) {
     @try {
         UIStackView *c = menuContainer(self);
         if (!c) return;
         for (UIView *v in c.arrangedSubviews) {
-            if (![[itemTitle(menuItemOfView(v)) description] isEqualToString:kSleepTitle]) continue;
             for (UIView *sv in v.subviews) {
                 @try {
                     if (sv.frame.size.height <= 1.0
                         && ![sv isKindOfClass:[UILabel class]]
-                        && ![sv isKindOfClass:[UIImageView class]]) {
+                        && ![sv isKindOfClass:[UIImageView class]]
+                        && ![sv isKindOfClass:[UIActivityIndicatorView class]]) {
                         sv.hidden = NO;
                     }
                 } @catch (id e) {}
@@ -230,6 +241,31 @@ static void showSleepSeparator(id self) {
         }
     } @catch (id e) {}
 }
+
+// 模块头部那个转圈是控制中心的占位视图，条目就绪后停掉并隐藏。
+static void hideSpinnerIn(UIView *view, int *hidden) {
+    if (!view) return;
+    for (UIView *v in view.subviews) {
+        if ([v isKindOfClass:[UIActivityIndicatorView class]]) {
+            UIActivityIndicatorView *sp = (UIActivityIndicatorView *)v;
+            [sp stopAnimating];
+            sp.hidden = YES;
+            (*hidden)++;
+            continue;
+        }
+        hideSpinnerIn(v, hidden);
+    }
+}
+
+static void hideSpinner(id self) {
+    @try {
+        int n = 0;
+        hideSpinnerIn(((UIView *(*)(id, SEL))objc_msgSend)(self, @selector(view)), &n);
+        if (n) MSILog(@"spinner hidden x%d", n);
+    } @catch (id e) {}
+}
+
+#pragma mark - 统一校正
 
 static void addSleepItem(id self) {
     UIImage *glyph = [UIImage systemImageNamed:@"moon.zzz.fill"];
@@ -242,9 +278,7 @@ static void addSleepItem(id self) {
         self, sel_registerName("addActionWithTitle:glyph:handler:"), kSleepTitle, glyph, handler);
 }
 
-#pragma mark - 统一入口：只在校正阶段做，永远不在展开动画里做
-
-static void syncMenu(id self, const char *tag, BOOL allowAdd) {
+static void syncMenu(id self, const char *tag) {
     @try {
         NSMutableArray *items = menuItems(self);
         UIStackView *c = menuContainer(self);
@@ -253,32 +287,69 @@ static void syncMenu(id self, const char *tag, BOOL allowAdd) {
         int removed = dedupeMenu(self);
 
         BOOL present = (sleepItemIn(self) != nil);
-        if (!present && allowAdd && items.count > 0) {
+        if (!present && items.count > 0) {
             addSleepItem(self);
             present = (sleepItemIn(self) != nil);
-            MSILog(@"%s: added sleep -> present=%d", tag, present);
+        }
+        if (present) {
+            [UIView performWithoutAnimation:^{
+                alignSleep(self);
+                revealSeparators(self);
+            }];
+            hideSpinner(self);
         }
 
-        [UIView performWithoutAnimation:^{
-            alignSleep(self);
-            showSleepSeparator(self);
-        }];
+        CGFloat vh = 0, ch = 0;
+        @try {
+            vh = ((UIView *(*)(id, SEL))objc_msgSend)(self, @selector(view)).frame.size.height;
+            ch = c.frame.size.height;
+        } @catch (id e) {}
 
         MSILog(@"%s: items=%lu views=%lu sleep=%d dedup=%d vh=%.1f ch=%.1f",
-               tag, (unsigned long)items.count,
-               (unsigned long)c.arrangedSubviews.count,
-               present, removed,
-               self ? ((UIView *)((id(*)(id,SEL))objc_msgSend)(self, @selector(view))).frame.size.height : 0,
-               c.frame.size.height);
+               tag, (unsigned long)items.count, (unsigned long)c.arrangedSubviews.count,
+               present, removed, vh, ch);
     } @catch (id e) {
         MSILog(@"%s: exception", tag);
     }
 }
 
-static void syncMenuAsync(id self, const char *tag, BOOL allowAdd) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        syncMenu(self, tag, allowAdd);
-    });
+static void syncMenuAsync(id self, const char *tag) {
+    dispatch_async(dispatch_get_main_queue(), ^{ syncMenu(self, tag); });
+}
+
+#pragma mark - 空清单补跑
+
+static char kRescueCountKey;
+
+static int rescueCount(id self) {
+    NSNumber *n = objc_getAssociatedObject(self, &kRescueCountKey);
+    return n ? n.intValue : 0;
+}
+
+// 只在清单为空时补跑 populateActions：
+// 空清单追加 ⇒ 刚好一套；系统随后若再来一次，dedupe 会把重复摘掉。
+static void rescueIfEmpty(id self, NSTimeInterval delay) {
+    @try {
+        NSMutableArray *items = menuItems(self);
+        if (!items || items.count > 0) return;
+        if (rescueCount(self) >= kMaxRescue) return;
+        objc_setAssociatedObject(self, &kRescueCountKey,
+                                 @(rescueCount(self) + 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            @try {
+                NSMutableArray *now = menuItems(self);
+                if (!now || now.count > 0) { syncMenu(self, "rescue-skip"); return; }
+                MSILog(@"rescue: calling populateActions");
+                ((void(*)(id, SEL))objc_msgSend)(self, sel_registerName("populateActions"));
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    syncMenu(self, "rescue");
+                });
+            } @catch (id e) {}
+        });
+    } @catch (id e) {}
 }
 
 #pragma mark - hook
@@ -291,16 +362,16 @@ static void (*orig_viewDidAppear)(id, SEL, BOOL);
 static void hw_viewDidLoad(id self, SEL _cmd) {
     if (orig_viewDidLoad) { orig_viewDidLoad(self, _cmd); }
     MSILog(@"viewDidLoad");
-    syncMenuAsync(self, "viewDidLoad", YES);
+    syncMenuAsync(self, "viewDidLoad");
 }
 
 static void hw_populate(id self, SEL _cmd) {
     if (orig_populate) { orig_populate(self, _cmd); }
     MSILog(@"populate");
-    syncMenuAsync(self, "populate", YES);
+    syncMenuAsync(self, "populate");
 }
 
-// 展开动画进行中：一句 UI 操作都不做，只记日志。
+// 展开动画进行中：不碰任何 UI，只记日志。
 static void hw_viewWillAppear(id self, SEL _cmd, BOOL animated) {
     if (orig_viewWillAppear) { orig_viewWillAppear(self, _cmd, animated); }
     NSMutableArray *items = menuItems(self);
@@ -308,11 +379,12 @@ static void hw_viewWillAppear(id self, SEL _cmd, BOOL animated) {
            (unsigned long)items.count, sleepItemIn(self) != nil);
 }
 
-// 展开结束：这时事务已经收尾，补条目、排首行、显分隔线都不会干扰系统动画。
 static void hw_viewDidAppear(id self, SEL _cmd, BOOL animated) {
     if (orig_viewDidAppear) { orig_viewDidAppear(self, _cmd, animated); }
     MSILog(@"viewDidAppear");
-    syncMenuAsync(self, "viewDidAppear", YES);
+    syncMenuAsync(self, "viewDidAppear");
+    // 上屏时清单还是空的 → 这份实例没有 populate 过，延迟补跑一次
+    rescueIfEmpty(self, 0.12);
 }
 
 static BOOL classImplementsSelector(Class cls, SEL sel) {
@@ -349,7 +421,7 @@ static void swizzleWhenReady(void) {
                            dispatch_get_main_queue(), ^{ swizzleWhenReady(); });
             return;
         }
-        MSILog(@"=== MenuSleepInject 1.5.0 loaded ===");
+        MSILog(@"=== MenuSleepInject 1.6.0 loaded ===");
         swizzleOwn(cls, @selector(viewDidLoad), (IMP)hw_viewDidLoad, (void **)&orig_viewDidLoad);
         swizzleOwn(cls, sel_registerName("populateActions"), (IMP)hw_populate, (void **)&orig_populate);
         swizzleOwn(cls, @selector(viewWillAppear:), (IMP)hw_viewWillAppear, (void **)&orig_viewWillAppear);
