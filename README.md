@@ -1,37 +1,21 @@
-# MenuSleepInject（CCRespring 休眠注入）
+# 电源菜单补丁（MenuSleepInject）
 
-独立小包：给 CCRespring 的控制中心快捷电源菜单注入「休眠」首行条目，点击后走 Reverie 的休眠链路（Darwin 通知 `lilliana.reverie.external`）。
+给 CCRespring 的「快捷电源」菜单注入「休眠」首行条目，并修掉「同一会话内第二次长按变空菜单」的问题。
 
-与 CCRespring 主包（`CCRespring.bundle` + `Reverie.dylib`）配合使用，主包原样不动。
+## 行为
 
-## 结构
+- 长按控制中心「快捷电源」→ 菜单第一行是「休眠」，下面依次是注销 / 重启 / 关机 / 安全模式 / 软重启设备 / 重启用户空间
+- 反复长按、收起、再展开，每次都是完整的 7 条（休眠始终第一行）
+- 「休眠」通过 Darwin 通知 `lilliana.reverie.external` 触发 Reverie 的休眠链路
 
-- 注入进程：`com.apple.springboard`
-- 目标类：`CCRespringCCUIMenuModuleViewController`
-- 挂钩：`viewWillAppear:`、`viewDidAppear:`、`populateActions`（先原实现，再在「已上屏」后注入）
-- 纯 ObjC runtime，不链 CydiaSubstrate
-- 产物：thin arm64e（CI 从 fat 切出后重签）
+## 实现要点（踩坑记录）
 
-## v1.1.0 修复
+1. 原 `-populateActions` 是追加语义且每个内容页实例只真正建一次原生条目，不能靠反复调用恢复
+2. 控制中心会清空 `_menuItems` 且不再补；本插件缓存首次完整清单，空时用 `addActionWithTitle:glyph:handler:` 重建
+3. `_visibleMenuItems` 必须校正为真实条目数，否则展开区域只有头部高度（看起来是空的）
+4. 重建行时图标不能为空，否则框架走无图标版式（文字居中）；图标优先取条目对象的 UIImage，取不到再从缓存行视图的 UIImageView 取
+5. 出包必须用 macOS 工具链（GitHub Actions），Linux 本地编出的 arm64e 有 ABI 问题会安全模式
 
-长按后偶发停在带转圈的「快捷电源」小胶囊（菜单空内容态）。原因是在 `populateActions`/`viewWillAppear` 阶段（展开动画进行中）就往 `_menuItems`、`_menuItemsContainer` 里插/挪条目，导致内容尺寸与视图层不一致，框架停在加载态。
+## 构建
 
-- 所有写入推迟到 `viewDidAppear`（展开结束、首帧上屏）之后，并在 `performWithoutAnimation` + `CATransaction` 关隐式动画中执行
-- 已上屏但 `_menuItems` 仍为空时自愈：隔 0.7s 重放 `populateActions`，最多两次（空数组重放不会重复条目）
-- swizzle 只改本类自有方法；`viewDidAppear:` 等继承方法用 `class_addMethod` 在本类新增，不改父类 IMP
-
-## 编译
-
-本地：
-
-```sh
-make package FINALPACKAGE=1
-```
-
-CI：推送到 `main` 或手动触发，macOS runner 编译 → `lipo -thin arm64e` → `ldid -S` → 按 RootHide 规范打包 `iphoneos-arm64e` deb → 解包复验 → 上传 artifact。
-
-## 依赖
-
-- `mobilesubstrate`
-- `com.sini.ccrespring`（主包，提供菜单与 Reverie）
-- `rootless-compat (>= 0.9)`（RootHide / Dopamine2）
+推送到 main 触发 `.github/workflows/build.yml`，产物为 `packages/com.sini.menusleepinject_*_iphoneos-arm64e.deb`（RootHide 无前缀、单切片 arm64e）。
