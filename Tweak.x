@@ -1,4 +1,4 @@
-// MenuSleepInject 1.9.3
+// MenuSleepInject 1.9.4
 //
 // 1.9.0 装上直接安全模式 —— 崩点几乎可以肯定是"在 populate 里把 _menuItemsContainer
 // 的既有行全部 removeArrangedSubview + removeFromSuperview"，在系统正跑动画/布局时
@@ -265,6 +265,56 @@ static BOOL restoreMenu(id self) {
     return YES;
 }
 
+#pragma mark - 内容页替换（每份实例都像第一次那样重新加载）
+
+static id gFreshKeepAlive;
+
+static id ivarValue(id obj, const char *name) {
+    if (!obj) return nil;
+    Ivar iv = class_getInstanceVariable(object_getClass(obj), name);
+    if (!iv) return nil;
+    return object_getIvar(obj, iv);
+}
+
+static BOOL setIvarValue(id obj, const char *name, id val) {
+    if (!obj) return NO;
+    Ivar iv = class_getInstanceVariable(object_getClass(obj), name);
+    if (!iv) return NO;
+    object_setIvar(obj, iv, val);
+    return YES;
+}
+
+// 收起时给模块换一份全新的内容页实例（不是置空：1.7.0 证实置空不会重建）。
+// 新实例从未 populate 过，展开时必然重走"第一次"那条路径，原生 6 条 + 休眠都在。
+static void replaceContentVC(id self) {
+    @try {
+        Class cls = object_getClass(self);
+        id module = ivarValue(self, "_module");
+        if (!module) { MSILog("replace: no _module"); return; }
+
+        id fresh = [[cls alloc] init];
+        if (!fresh) { MSILog("replace: alloc failed"); return; }
+        setIvarValue(fresh, "_module", module);
+
+        BOOL ok = NO;
+        SEL setter = sel_registerName("setContentViewController:");
+        if ([module respondsToSelector:setter]) {
+            ((void(*)(id, SEL, id))objc_msgSend)(module, setter, fresh);
+            ok = YES;
+        } else {
+            @try { [module setValue:fresh forKey:@"contentViewController"]; ok = YES; }
+            @catch (id e) { ok = NO; }
+        }
+        if (!ok) { ok = setIvarValue(module, "_contentViewController", fresh); }
+        if (!ok) { MSILog("replace: cannot set contentViewController"); return; }
+
+        gFreshKeepAlive = fresh;
+        MSILog("replace: fresh %p for module %p", fresh, module);
+    } @catch (id e) {
+        MSILog("replace: exception %s", [[e description] UTF8String] ?: "?");
+    }
+}
+
 static void ensureSleepFirst(id self, const char *tag) {
     if (!canTouchMenu(self)) { MSILog("%s: menu not ready, skip", tag); return; }
     if (sleepItemIn(self) == nil) { addSleepItem(self); }
@@ -358,6 +408,7 @@ static void hw_viewDidDisappear(id self, SEL _cmd, BOOL animated) {
         NSMutableArray *items = menuItems(self);
         MSILog("viewDidDisappear: items=%lu self=%p", (unsigned long)items.count, self);
         if (items.count > 0) { cacheMenu(self); }
+        replaceContentVC(self);
     } @catch (id e) {}
 }
 
@@ -395,7 +446,7 @@ static void swizzleWhenReady(void) {
                            dispatch_get_main_queue(), ^{ swizzleWhenReady(); });
             return;
         }
-        MSILog("=== MenuSleepInject 1.9.3 loaded ===");
+        MSILog("=== MenuSleepInject 1.9.4 loaded ===");
         swizzleOwn(cls, sel_registerName("populateActions"), (IMP)hw_populate, (void **)&orig_populate);
         swizzleOwn(cls, @selector(viewWillAppear:), (IMP)hw_viewWillAppear, (void **)&orig_viewWillAppear);
         swizzleOwn(cls, @selector(viewDidAppear:), (IMP)hw_viewDidAppear, (void **)&orig_viewDidAppear);
