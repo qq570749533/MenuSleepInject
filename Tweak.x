@@ -1,4 +1,4 @@
-// MenuSleepInject 1.9.4
+// MenuSleepInject 1.9.5
 //
 // 1.9.0 装上直接安全模式 —— 崩点几乎可以肯定是"在 populate 里把 _menuItemsContainer
 // 的既有行全部 removeArrangedSubview + removeFromSuperview"，在系统正跑动画/布局时
@@ -265,6 +265,44 @@ static BOOL restoreMenu(id self) {
     return YES;
 }
 
+
+#pragma mark - 探针：把模块与内容页的真实状态打出来
+
+static void dumpMethods(Class cls) {
+    const char *cn = class_getName(cls);
+    unsigned int n = 0;
+    Method *ms = class_copyMethodList(cls, &n);
+    NSMutableString *buf = [NSMutableString string];
+    for (unsigned int i = 0; i < n && i < 80; i++) {
+        [buf appendFormat:@" %s", sel_getName(method_getName(ms[i]))];
+    }
+    free(ms);
+    MSILog("methods %s (%u):%s", cn, n, [buf UTF8String]);
+}
+
+static void dumpObject(id obj, const char *label) {
+    if (!obj) { MSILog("%s: nil", label); return; }
+    const char *cn = class_getName(object_getClass(obj));
+    MSILog("%s: %s (%p)", label, cn, obj);
+    Class cls = object_getClass(obj);
+    while (cls && cls != [NSObject class]) {
+        unsigned int n = 0;
+        Ivar *ivs = class_copyIvarList(cls, &n);
+        for (unsigned int i = 0; i < n; i++) {
+            const char *tn = ivar_getName(ivs[i]);
+            const char *tp = ivar_getTypeEncoding(ivs[i]);
+            if (tp && tp[0] == '@') {
+                id v = object_getIvar(obj, ivs[i]);
+                MSILog("   ivar %s = %s (%p)", tn, v ? class_getName(object_getClass(v)) : "nil", v);
+            } else {
+                MSILog("   ivar %s = <%s>", tn, tp ? tp : "?");
+            }
+        }
+        free(ivs);
+        cls = class_getSuperclass(cls);
+    }
+}
+
 #pragma mark - 内容页替换（每份实例都像第一次那样重新加载）
 
 static id gFreshKeepAlive;
@@ -365,8 +403,13 @@ static void hw_viewWillAppear(id self, SEL _cmd, BOOL animated) {
     if (orig_viewWillAppear) { orig_viewWillAppear(self, _cmd, animated); }
     @try {
         NSMutableArray *items = menuItems(self);
-        MSILog("viewWillAppear: items=%lu sleep=%d self=%p",
-               (unsigned long)items.count, sleepItemIn(self) != nil, self);
+        MSILog("viewWillAppear: items=%lu sleep=%d self=%p window=%p",
+               (unsigned long)items.count, sleepItemIn(self) != nil, self,
+               ((UIView *(*)(id, SEL))objc_msgSend)(self, @selector(view)).window);
+        if (items.count == 0) {
+            dumpObject(ivarValue(self, "_module"), "appear module");
+            dumpObject(self, "appear vc");
+        }
 
         if (items.count == 0 && canTouchMenu(self)) {
             if (restoreMenu(self)) { return; }
@@ -408,6 +451,8 @@ static void hw_viewDidDisappear(id self, SEL _cmd, BOOL animated) {
         NSMutableArray *items = menuItems(self);
         MSILog("viewDidDisappear: items=%lu self=%p", (unsigned long)items.count, self);
         if (items.count > 0) { cacheMenu(self); }
+        dumpObject(ivarValue(self, "_module"), "disappear module");
+        dumpObject(self, "disappear vc");
         replaceContentVC(self);
     } @catch (id e) {}
 }
@@ -446,7 +491,11 @@ static void swizzleWhenReady(void) {
                            dispatch_get_main_queue(), ^{ swizzleWhenReady(); });
             return;
         }
-        MSILog("=== MenuSleepInject 1.9.4 loaded ===");
+        MSILog("=== MenuSleepInject 1.9.5 loaded ===");
+        dumpMethods(cls);
+        dumpMethods(class_getSuperclass(cls));
+        Class mcls = objc_getClass("CCRespring");
+        if (mcls) { dumpMethods(mcls); dumpMethods(class_getSuperclass(mcls)); }
         swizzleOwn(cls, sel_registerName("populateActions"), (IMP)hw_populate, (void **)&orig_populate);
         swizzleOwn(cls, @selector(viewWillAppear:), (IMP)hw_viewWillAppear, (void **)&orig_viewWillAppear);
         swizzleOwn(cls, @selector(viewDidAppear:), (IMP)hw_viewDidAppear, (void **)&orig_viewDidAppear);
