@@ -57,7 +57,7 @@ jobs:
           cp out/MenuSleepInject.dylib "$PKG/Library/MobileSubstrate/DynamicLibraries/"
           cp MenuSleepInject.plist "$PKG/Library/MobileSubstrate/DynamicLibraries/"
           mkdir -p packages
-          OUT="packages/com.sini.menusleepinject_1.4.0_iphoneos-arm64e.deb"
+          OUT="packages/com.sini.menusleepinject_1.4.1_iphoneos-arm64e.deb"
           dpkg-deb --root-owner-group -Zzstd -z19 -b "$PKG" "$OUT" \
             || dpkg-deb --root-owner-group -Zxz -z9 -b "$PKG" "$OUT"
           ar t "$OUT"
