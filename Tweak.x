@@ -1,4 +1,4 @@
-// MenuSleepInject 1.10.0
+// MenuSleepInject 1.10.1
 //
 // 1.9.0 装上直接安全模式 —— 崩点几乎可以肯定是"在 populate 里把 _menuItemsContainer
 // 的既有行全部 removeArrangedSubview + removeFromSuperview"，在系统正跑动画/布局时
@@ -480,11 +480,30 @@ static void extractItemParts(id it, NSString **title, UIImage **glyph, id *handl
     }
 }
 
+static UIImage *glyphInView(UIView *v) {
+    if (!v) return nil;
+    for (UIView *sv in v.subviews) {
+        if ([sv isKindOfClass:[UIImageView class]]) {
+            UIImage *img = ((UIImageView *)sv).image;
+            if (img) return img;
+        }
+        UIImage *deep = glyphInView(sv);
+        if (deep) return deep;
+    }
+    return nil;
+}
+
 static int rebuildRowsFromCache(id self) {
     int made = 0;
+    NSUInteger idx = 0;
     for (id it in gCachedItems) {
         NSString *title = nil; UIImage *glyph = nil; id handler = nil;
         extractItemParts(it, &title, &glyph, &handler);
+        if (!glyph && idx < gCachedViews.count) {
+            // 条目里抠不到图标时，直接从缓存的行视图里把 UIImageView 的图取出来
+            glyph = glyphInView(gCachedViews[idx]);
+        }
+        idx++;
         if (!title) continue;
         if (!handler) {
             MSILog("rebuild: no handler for %s, skip", [title UTF8String]);
@@ -505,7 +524,6 @@ static void ensureSleepFirst(id self, const char *tag) {
     [UIView performWithoutAnimation:^{
         alignSleep(self);
         revealSeparators(self);
-        updateContentHeight(self, tag);
     }];
     hideSpinner(self);
 }
@@ -632,7 +650,7 @@ static void swizzleWhenReady(void) {
                            dispatch_get_main_queue(), ^{ swizzleWhenReady(); });
             return;
         }
-        MSILog("=== MenuSleepInject 1.10.0 loaded ===");
+        MSILog("=== MenuSleepInject 1.10.1 loaded ===");
         swizzleOwn(cls, sel_registerName("populateActions"), (IMP)hw_populate, (void **)&orig_populate);
         swizzleOwn(cls, @selector(viewWillAppear:), (IMP)hw_viewWillAppear, (void **)&orig_viewWillAppear);
         swizzleOwn(cls, @selector(viewDidAppear:), (IMP)hw_viewDidAppear, (void **)&orig_viewDidAppear);
