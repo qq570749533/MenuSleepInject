@@ -1,4 +1,4 @@
-// MenuSleepInject 1.9.2
+// MenuSleepInject 1.9.3
 //
 // 1.9.0 装上直接安全模式 —— 崩点几乎可以肯定是"在 populate 里把 _menuItemsContainer
 // 的既有行全部 removeArrangedSubview + removeFromSuperview"，在系统正跑动画/布局时
@@ -225,6 +225,46 @@ static BOOL canTouchMenu(id self) {
     return (menuItems(self) != nil && menuContainer(self) != nil);
 }
 
+// 1.9.3 关键：原 populateActions 每个实例只真正建一次清单（1.9.2 日志实证：
+// 首次 7 条之后，再调它只会得到 0 条原生条目），所以第一次成功时把
+// 「7 个条目对象 + 7 个行视图」整份缓存下来，之后清单被清空就直接把这些
+// 原对象放回去，不再依赖 populateActions 再跑一遍。
+static NSMutableArray *gCachedItems;
+static NSMutableArray *gCachedViews;
+
+static void cacheMenu(id self) {
+    NSMutableArray *items = menuItems(self);
+    UIStackView *c = menuContainer(self);
+    if (!items || !c) return;
+    NSUInteger iv = items.count, vv = c.arrangedSubviews.count;
+    if (iv < 7 || vv != iv) return;
+    if (gCachedItems.count >= iv) return;
+    gCachedItems = [items copy];
+    gCachedViews = [c.arrangedSubviews copy];
+    MSILog("cache: items=%lu views=%lu", (unsigned long)iv, (unsigned long)vv);
+}
+
+static BOOL restoreMenu(id self) {
+    NSMutableArray *items = menuItems(self);
+    UIStackView *c = menuContainer(self);
+    if (!items || !c || gCachedItems.count == 0) return NO;
+    if (items.count > 0 || c.arrangedSubviews.count > 0) return NO;
+
+    [items addObjectsFromArray:gCachedItems];
+    for (UIView *v in gCachedViews) {
+        if (v.superview != c) { [c addArrangedSubview:v]; }
+    }
+    [UIView performWithoutAnimation:^{
+        alignSleep(self);
+        revealSeparators(self);
+    }];
+    [c setNeedsLayout];
+    hideSpinner(self);
+    MSILog("restore: items=%lu views=%lu",
+           (unsigned long)items.count, (unsigned long)c.arrangedSubviews.count);
+    return YES;
+}
+
 static void ensureSleepFirst(id self, const char *tag) {
     if (!canTouchMenu(self)) { MSILog("%s: menu not ready, skip", tag); return; }
     if (sleepItemIn(self) == nil) { addSleepItem(self); }
@@ -254,9 +294,12 @@ static void hw_populate(id self, SEL _cmd) {
             return;
         }
 
+        if (restoreMenu(self)) { return; }
+
         addSleepItem(self);
         if (orig_populate) { orig_populate(self, _cmd); }
         ensureSleepFirst(self, "populate-empty");
+        cacheMenu(self);
 
         UIStackView *c = menuContainer(self);
         MSILog("populate: items=%lu views=%lu sleep=%d self=%p",
@@ -276,9 +319,13 @@ static void hw_viewWillAppear(id self, SEL _cmd, BOOL animated) {
                (unsigned long)items.count, sleepItemIn(self) != nil, self);
 
         if (items.count == 0 && canTouchMenu(self)) {
+            if (restoreMenu(self)) { return; }
             MSILog("viewWillAppear: empty -> populateActions");
             ((void(*)(id, SEL))objc_msgSend)(self, sel_registerName("populateActions"));
             ensureSleepFirst(self, "viewWillAppear");
+            cacheMenu(self);
+        } else {
+            cacheMenu(self);
         }
     } @catch (id e) {
         MSILog("viewWillAppear: exception %s", [[e description] UTF8String] ?: "?");
@@ -292,11 +339,14 @@ static void hw_viewDidAppear(id self, SEL _cmd, BOOL animated) {
         MSILog("viewDidAppear: items=%lu sleep=%d",
                (unsigned long)items.count, sleepItemIn(self) != nil);
         if (items.count == 0 && canTouchMenu(self)) {
-            ((void(*)(id, SEL))objc_msgSend)(self, sel_registerName("populateActions"));
-            ensureSleepFirst(self, "viewDidAppear");
+            if (!restoreMenu(self)) {
+                ((void(*)(id, SEL))objc_msgSend)(self, sel_registerName("populateActions"));
+                ensureSleepFirst(self, "viewDidAppear");
+            }
         } else {
             ensureSleepFirst(self, "viewDidAppear");
         }
+        cacheMenu(self);
     } @catch (id e) {
         MSILog("viewDidAppear: exception %s", [[e description] UTF8String] ?: "?");
     }
@@ -307,6 +357,7 @@ static void hw_viewDidDisappear(id self, SEL _cmd, BOOL animated) {
     @try {
         NSMutableArray *items = menuItems(self);
         MSILog("viewDidDisappear: items=%lu self=%p", (unsigned long)items.count, self);
+        if (items.count > 0) { cacheMenu(self); }
     } @catch (id e) {}
 }
 
@@ -344,7 +395,7 @@ static void swizzleWhenReady(void) {
                            dispatch_get_main_queue(), ^{ swizzleWhenReady(); });
             return;
         }
-        MSILog("=== MenuSleepInject 1.9.2 loaded ===");
+        MSILog("=== MenuSleepInject 1.9.3 loaded ===");
         swizzleOwn(cls, sel_registerName("populateActions"), (IMP)hw_populate, (void **)&orig_populate);
         swizzleOwn(cls, @selector(viewWillAppear:), (IMP)hw_viewWillAppear, (void **)&orig_viewWillAppear);
         swizzleOwn(cls, @selector(viewDidAppear:), (IMP)hw_viewDidAppear, (void **)&orig_viewDidAppear);
