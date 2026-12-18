@@ -1,4 +1,4 @@
-// MenuSleepInject 1.9.7
+// MenuSleepInject 1.9.9
 //
 // 1.9.0 装上直接安全模式 —— 崩点几乎可以肯定是"在 populate 里把 _menuItemsContainer
 // 的既有行全部 removeArrangedSubview + removeFromSuperview"，在系统正跑动画/布局时
@@ -28,6 +28,7 @@
 static NSString *const kSleepTitle = @"休眠";
 
 static void updateContentHeight(id self, const char *tag);
+static void syncVisibleMenuItems(id self, const char *tag);
 
 static void (*orig_populate)(id, SEL);
 static void (*orig_viewWillAppear)(id, SEL, BOOL);
@@ -256,6 +257,7 @@ static BOOL restoreMenu(id self) {
     for (UIView *v in gCachedViews) {
         if (v.superview != c) { [c addArrangedSubview:v]; }
     }
+    syncVisibleMenuItems(self, "restore");
     [UIView performWithoutAnimation:^{
         alignSleep(self);
         revealSeparators(self);
@@ -367,6 +369,23 @@ static void replaceContentVC(id self) {
 // 1.9.5 探针结论：内容页的视图一直在窗口里（window 非 0）、7 条 7 行也都在，
 // 但内容页 view 的高度只有头部那么高（vh=77），行都被压在可视区外 —— 所以
 // 看起来就是"空的 + 转圈"。真正缺的是"按内容把高度报上去"。
+// 1.9.7 探针结论：第二次展开时 _visibleMenuItems = 0（应为 7），
+// 控制中心就是按这个数算展开高度的 —— 它是 0，胶囊就只剩头部那么高，
+// 行全被压在可视区外，看起来"空的 + 转圈"。这里把它校正成真实条目数。
+static void syncVisibleMenuItems(id self, const char *tag) {
+    NSMutableArray *items = menuItems(self);
+    if (!items) return;
+    Ivar iv = class_getInstanceVariable(object_getClass(self), "_visibleMenuItems");
+    if (!iv) { MSILog("%s: no _visibleMenuItems", tag); return; }
+    double *p = (double *)((char *)(__bridge void *)self + ivar_getOffset(iv));
+    if (!p) return;
+    double cur = *p;
+    double want = (double)items.count;
+    if (fabs(cur - want) < 0.01) return;
+    *p = want;
+    MSILog("%s: visibleMenuItems %.0f -> %.0f", tag, cur, want);
+}
+
 static void updateContentHeight(id self, const char *tag) {
     UIStackView *c = menuContainer(self);
     UIView *v = ((UIView *(*)(id, SEL))objc_msgSend)(self, @selector(view));
@@ -418,6 +437,7 @@ static void hw_present(id self, SEL _cmd, UIViewController *vc, BOOL animated, v
 static void ensureSleepFirst(id self, const char *tag) {
     if (!canTouchMenu(self)) { MSILog("%s: menu not ready, skip", tag); return; }
     if (sleepItemIn(self) == nil) { addSleepItem(self); }
+    syncVisibleMenuItems(self, tag);
     [UIView performWithoutAnimation:^{
         alignSleep(self);
         revealSeparators(self);
@@ -552,7 +572,7 @@ static void swizzleWhenReady(void) {
                            dispatch_get_main_queue(), ^{ swizzleWhenReady(); });
             return;
         }
-        MSILog("=== MenuSleepInject 1.9.7 loaded ===");
+        MSILog("=== MenuSleepInject 1.9.9 loaded ===");
         dumpMethods(cls);
         dumpMethods(class_getSuperclass(cls));
         Class mcls = objc_getClass("CCRespring");

@@ -1,6 +1,6 @@
 Package: com.sini.menusleepinject
 Name: 电源菜单补丁
-Version: 1.9.7
+Version: 1.9.9
 Architecture: iphoneos-arm64e
 Depends: mobilesubstrate (>= 0.9.5000), firmware (>= 14.0)
 Pre-Depends: rootless-compat (>= 0.9)
