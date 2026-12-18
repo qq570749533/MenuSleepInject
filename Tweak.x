@@ -1,4 +1,4 @@
-// MenuSleepInject 1.9.9
+// MenuSleepInject 1.9.10
 //
 // 1.9.0 装上直接安全模式 —— 崩点几乎可以肯定是"在 populate 里把 _menuItemsContainer
 // 的既有行全部 removeArrangedSubview + removeFromSuperview"，在系统正跑动画/布局时
@@ -253,9 +253,23 @@ static BOOL restoreMenu(id self) {
     if (!items || !c || gCachedItems.count == 0) return NO;
     if (items.count > 0 || c.arrangedSubviews.count > 0) return NO;
 
-    [items addObjectsFromArray:gCachedItems];
-    for (UIView *v in gCachedViews) {
-        if (v.superview != c) { [c addArrangedSubview:v]; }
+    // 优先用框架自己的 addAction: 重建行视图（新视图、原生布局）；
+    // 直接塞回旧视图会出现"胶囊高度对了但行是空白的"。
+    SEL addSel = sel_registerName("addAction:");
+    BOOL viaAdd = [self respondsToSelector:addSel];
+    if (viaAdd) {
+        for (id it in gCachedItems) {
+            ((void(*)(id, SEL, id))objc_msgSend)(self, addSel, it);
+        }
+        MSILog("restore: via addAction: items=%lu views=%lu",
+               (unsigned long)items.count, (unsigned long)c.arrangedSubviews.count);
+    } else {
+        [items addObjectsFromArray:gCachedItems];
+        for (UIView *v in gCachedViews) {
+            if (v.superview != c) { [c addArrangedSubview:v]; }
+        }
+        MSILog("restore: via stale views items=%lu views=%lu",
+               (unsigned long)items.count, (unsigned long)c.arrangedSubviews.count);
     }
     syncVisibleMenuItems(self, "restore");
     [UIView performWithoutAnimation:^{
@@ -572,7 +586,7 @@ static void swizzleWhenReady(void) {
                            dispatch_get_main_queue(), ^{ swizzleWhenReady(); });
             return;
         }
-        MSILog("=== MenuSleepInject 1.9.9 loaded ===");
+        MSILog("=== MenuSleepInject 1.9.10 loaded ===");
         dumpMethods(cls);
         dumpMethods(class_getSuperclass(cls));
         Class mcls = objc_getClass("CCRespring");
