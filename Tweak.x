@@ -1,4 +1,4 @@
-// MenuSleepInject 1.10.2（最终版）
+// MenuSleepInject 1.0（最终版）
 //
 // 作用：在 CCRespring 的「快捷电源」菜单里，把「休眠」固定在第一行（走 Reverie 休眠链路）。
 //
@@ -499,7 +499,7 @@ static void swizzleWhenReady(void) {
                            dispatch_get_main_queue(), ^{ swizzleWhenReady(); });
             return;
         }
-        MSILog("=== MenuSleepInject 1.10.2 loaded ===");
+        MSILog("=== MenuSleepInject 1.0 loaded ===");
         swizzleOwn(cls, sel_registerName("populateActions"), (IMP)hw_populate, (void **)&orig_populate);
         swizzleOwn(cls, @selector(viewWillAppear:), (IMP)hw_viewWillAppear, (void **)&orig_viewWillAppear);
         swizzleOwn(cls, @selector(viewDidAppear:), (IMP)hw_viewDidAppear, (void **)&orig_viewDidAppear);
