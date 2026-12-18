@@ -381,6 +381,7 @@ static BOOL restoreMenu(id self) {
         revealSeparators(self);
         updateContentHeight(self, "restore");
     }];
+    [c setNeedsLayout];
     hideSpinner(self);
     MSILog("restore: items=%lu views=%lu",
            (unsigned long)items.count, (unsigned long)c.arrangedSubviews.count);
@@ -404,7 +405,10 @@ static void hw_populate(id self, SEL _cmd) {
             return;
         }
 
-        // 空清单：先加休眠，再让原实现追加 6 条 → 7 条、休眠第一行
+        // 空清单：先用缓存整套重建（同一实例原实现只建一次，再调它只返回 0 条）
+        if (restoreMenu(self)) { return; }
+
+        // 真正的首次：先加休眠，再让原实现追加 6 条 → 7 条、休眠第一行
         addSleepItem(self);
         if (orig_populate) { orig_populate(self, _cmd); }
         ensureSleepFirst(self, "populate-empty");
