@@ -1,20 +1,34 @@
-// MenuSleepInject — 把 Reverie 休眠作为首行条目注入 CCRespring 快捷电源菜单。
+// MenuSleepInject v1.1.0 — 把 Reverie 休眠作为首行条目注入 CCRespring 快捷电源菜单。
+//
+// v1.1.0 修复「长按后停在带转圈的『快捷电源』小胶囊」：
+//   1. 不再在 populateActions / viewWillAppear 里改菜单。展开动画进行中往
+//      _menuItems 或 _menuItemsContainer 里插入/挪动条目，会让菜单
+//      contentMetrics 与视图层短暂不一致，框架就停在空内容 + 转圈态。
+//      现在所有写入都推迟到 viewDidAppear（展开结束、首帧已上屏）之后。
+//   2. 布局写入包在 performWithoutAnimation + CATransaction 关隐式动画里，
+//      插首行不会触发带动画的重排。
+//   3. 兜底自愈：已上屏但 _menuItems 仍为空（框架停在空态）时，隔 0.7s
+//      重放一次 populateActions，最多两次；空数组重放不会产生重复条目。
+//   4. swizzle 只改本类自己实现的方法；继承来的（如 viewDidAppear:）用
+//      class_addMethod 在本类新增，绝不改父类 IMP 影响其它菜单模块。
 //
 // 结构（CCUIMenuModuleViewController 父类，ControlCenterUIKit）：
 //   - 条目数组 ivar：_menuItems（NSMutableArray），元素 CCUIMenuModuleItem，标题 ivar _title
 //   - 容器视图 ivar：_menuItemsContainer（UIStackView），子视图经 _menuItem ivar 反指条目
 //   - 父类添加条目：- addActionWithTitle:glyph:handler:
 //
-// 实现要点：
-//   - 空数组阶段（原生条目尚未 populate）跳过注入，避免被随后的重建冲掉。
-//   - 对齐时数据层（_menuItems）与视图层（stackView arrangedSubviews）双写首行。
-//   - 沿父类链遍历 ivar；仅对象类型 ivar 取 object_getIvar，避免非对象位被当对象 retain。
+// 休眠动作走 Reverie 的 Darwin 通知 lilliana.reverie.external。
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <CoreFoundation/CoreFoundation.h>
+
+static NSString *const kSleepTitle = @"休眠";
+
+#pragma mark - Reverie 休眠
 
 static void ReveriePostSleep(void) {
     CFNotificationCenterPostNotification(
@@ -22,6 +36,8 @@ static void ReveriePostSleep(void) {
         CFSTR("lilliana.reverie.external"),
         NULL, NULL, TRUE);
 }
+
+#pragma mark - ivar 遍历
 
 // 沿父类链遍历 ivar；非对象类型 ivar 不读 object_getIvar。
 static void enumerateIvars(id self, void(^body)(Ivar iv, id val)) {
@@ -60,6 +76,8 @@ static UIStackView *menuContainer(id self) {
     });
     return c;
 }
+
+#pragma mark - 条目标题
 
 static NSString *itemTitle(id it) {
     if (!it) return nil;
@@ -103,35 +121,46 @@ static id menuItemOfView(UIView *v) {
     return nil;
 }
 
-// 数据层 + 视图层双写首行。
+#pragma mark - 布局
+
+static BOOL hasSleepItem(id self) {
+    NSMutableArray *items = menuItems(self);
+    if (!items) return NO;
+    for (id it in items) {
+        if ([[itemTitle(it) description] isEqualToString:kSleepTitle]) return YES;
+    }
+    return NO;
+}
+
+// 把已存在的休眠条目挪到首行（数据层 + 视图层双写）。
 static void alignSleep(id self) {
     @try {
         NSMutableArray *items = menuItems(self);
-        if (!items) return;
-
-        NSUInteger idx = NSNotFound;
-        for (NSUInteger j = 0; j < items.count; j++) {
-            if ([[itemTitle(items[j]) description] isEqualToString:@"休眠"]) { idx = j; break; }
-        }
-        if (idx != NSNotFound && idx != 0) {
-            id o = items[idx];
-            [items removeObjectAtIndex:idx];
-            [items insertObject:o atIndex:0];
+        if (items) {
+            NSUInteger idx = NSNotFound;
+            for (NSUInteger j = 0; j < items.count; j++) {
+                if ([[itemTitle(items[j]) description] isEqualToString:kSleepTitle]) { idx = j; break; }
+            }
+            if (idx != NSNotFound && idx != 0) {
+                id o = items[idx];
+                [items removeObjectAtIndex:idx];
+                [items insertObject:o atIndex:0];
+            }
         }
 
         UIStackView *c = menuContainer(self);
-        if (c) {
-            NSArray *sub = c.arrangedSubviews;
-            NSUInteger vidx = NSNotFound;
-            for (NSUInteger j = 0; j < sub.count; j++) {
-                id mi = menuItemOfView(sub[j]);
-                if ([[itemTitle(mi) description] isEqualToString:@"休眠"]) { vidx = j; break; }
-            }
-            if (vidx != NSNotFound && vidx != 0) {
-                UIView *v = sub[vidx];
-                [c removeArrangedSubview:v];
-                [c insertArrangedSubview:v atIndex:0];
-            }
+        if (!c) return;
+
+        NSArray *sub = c.arrangedSubviews;
+        NSUInteger vidx = NSNotFound;
+        for (NSUInteger j = 0; j < sub.count; j++) {
+            id mi = menuItemOfView(sub[j]);
+            if ([[itemTitle(mi) description] isEqualToString:kSleepTitle]) { vidx = j; break; }
+        }
+        if (vidx != NSNotFound && vidx != 0) {
+            UIView *v = sub[vidx];
+            [c removeArrangedSubview:v];
+            [c insertArrangedSubview:v atIndex:0];
         }
     } @catch (id e) {}
 }
@@ -145,7 +174,7 @@ static void showSleepSeparator(id self) {
         for (UIView *v in c.arrangedSubviews) {
             @try {
                 id mi = menuItemOfView(v);
-                if (![[itemTitle(mi) description] isEqualToString:@"休眠"]) continue;
+                if (![[itemTitle(mi) description] isEqualToString:kSleepTitle]) continue;
                 for (UIView *sv in v.subviews) {
                     @try {
                         if (sv.frame.size.height <= 1.0
@@ -161,7 +190,7 @@ static void showSleepSeparator(id self) {
 }
 
 static void addSleepItem(id self) {
-    NSString *title = @"休眠";
+    NSString *title = kSleepTitle;
     UIImage *glyph  = [UIImage systemImageNamed:@"moon.zzz.fill"];
     void (^handler)(void) = ^{ ReveriePostSleep(); };
     SEL addSel = sel_registerName("addActionWithTitle:glyph:handler:");
@@ -169,34 +198,116 @@ static void addSleepItem(id self) {
      objc_msgSend)(self, addSel, title, glyph, handler);
 }
 
-static void ensureSleepItem(id self) {
+#pragma mark - 注入时机
+
+static void injectMenu(id self) {
     @try {
+        if (!self) return;
+        if (![self isViewLoaded]) return;
+        UIView *host = [self view];
+        if (!host || !host.window) return;               // 已消失或尚未上屏
         NSMutableArray *items = menuItems(self);
-        if (!items || items.count == 0) return;  // 原生条目尚未 populate，跳过
+        if (!items || items.count == 0) return;           // 框架还没 populate，交给自愈逻辑
 
-        BOOL hasSleep = NO;
-        for (id it in items) {
-            if ([[itemTitle(it) description] isEqualToString:@"休眠"]) { hasSleep = YES; break; }
+        if (!hasSleepItem(self)) {
+            [UIView performWithoutAnimation:^{ addSleepItem(self); }];
         }
-        if (!hasSleep) { addSleepItem(self); }
-
-        dispatch_async(dispatch_get_main_queue(), ^{
+        [UIView performWithoutAnimation:^{
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
             alignSleep(self);
             showSleepSeparator(self);
-        });
+            [CATransaction commit];
+        }];
     } @catch (id e) {}
 }
 
-static void (*orig_viewWillAppear)(id, SEL, BOOL);
-static void hw_viewWillAppear(id self, SEL _cmd, BOOL animated) {
-    if (orig_viewWillAppear) { orig_viewWillAppear(self, _cmd, animated); }
-    ensureSleepItem(self);
+// 自愈：已上屏但菜单条目仍为空（框架停在空内容 + 转圈），重放 populateActions。
+// 只在 items.count == 0 时调用，空数组重放不会产生重复条目。
+static void rescueEmptyMenu(id self, int attempt) {
+    @try {
+        if (attempt > 2) return;
+        if (!self) return;
+        if (![self isViewLoaded]) return;
+        UIView *host = [self view];
+        if (!host || !host.window) return;
+        NSMutableArray *items = menuItems(self);
+        if (items.count > 0) { injectMenu(self); return; }
+
+        SEL sel = sel_registerName("populateActions");
+        if (![self respondsToSelector:sel]) return;
+        ((void(*)(id, SEL))objc_msgSend)(self, sel);
+
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ rescueEmptyMenu(self, attempt + 1); });
+    } @catch (id e) {}
 }
 
+static void injectWhenPresented(id self) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @try {
+            injectMenu(self);
+            NSMutableArray *items = menuItems(self);
+            if (items.count == 0) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.7 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{ rescueEmptyMenu(self, 0); });
+            }
+        } @catch (id e) {}
+    });
+}
+
+#pragma mark - 安全 swizzle（只动本类自己的方法）
+
+static BOOL classImplementsSelector(Class cls, SEL sel) {
+    unsigned int n = 0;
+    Method *list = class_copyMethodList(cls, &n);
+    BOOL found = NO;
+    for (unsigned int i = 0; i < n; i++) {
+        if (method_getName(list[i]) == sel) { found = YES; break; }
+    }
+    free(list);
+    return found;
+}
+
+// 只改 cls 自身实现的方法；继承来的用 class_addMethod 在 cls 上新增，
+// 避免把父类（CCUIMenuModuleViewController / UIViewController）的 IMP 改掉。
+static BOOL hookOwnMethod(Class cls, SEL sel, IMP newImp, IMP *origOut) {
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return NO;
+    const char *types = method_getTypeEncoding(m);
+    IMP orig = method_getImplementation(m);
+    if (origOut) *origOut = orig;
+
+    if (classImplementsSelector(cls, sel)) {
+        method_setImplementation(m, newImp);
+    } else {
+        class_addMethod(cls, sel, newImp, types);
+    }
+    return YES;
+}
+
+#pragma mark - 钩子
+
+static void (*orig_viewWillAppear)(id, SEL, BOOL);
+static void (*orig_viewDidAppear)(id, SEL, BOOL);
 static void (*orig_populate)(id, SEL);
+
+static void hw_viewWillAppear(id self, SEL _cmd, BOOL animated) {
+    if (orig_viewWillAppear) { orig_viewWillAppear(self, _cmd, animated); }
+    // 不在此处改菜单：展开动画进行中写入会让菜单停在空内容态。
+}
+
+static void hw_viewDidAppear(id self, SEL _cmd, BOOL animated) {
+    if (orig_viewDidAppear) { orig_viewDidAppear(self, _cmd, animated); }
+    injectWhenPresented(self);
+}
+
 static void hw_populate(id self, SEL _cmd) {
     if (orig_populate) { orig_populate(self, _cmd); }
-    ensureSleepItem(self);
+    // populate 可能发生在展开前；只有已上屏才直接补条目，否则等 viewDidAppear。
+    @try {
+        if ([self isViewLoaded] && [self view].window) injectWhenPresented(self);
+    } @catch (id e) {}
 }
 
 static void swizzleWhenReady(void) {
@@ -210,16 +321,12 @@ static void swizzleWhenReady(void) {
                            dispatch_get_main_queue(), ^{ swizzleWhenReady(); });
             return;
         }
-        Method m1 = class_getInstanceMethod(cls, @selector(viewWillAppear:));
-        if (m1) {
-            orig_viewWillAppear = (void(*)(id, SEL, BOOL))method_getImplementation(m1);
-            method_setImplementation(m1, (IMP)hw_viewWillAppear);
-        }
-        Method m2 = class_getInstanceMethod(cls, @selector(populateActions));
-        if (m2) {
-            orig_populate = (void(*)(id, SEL))method_getImplementation(m2);
-            method_setImplementation(m2, (IMP)hw_populate);
-        }
+        hookOwnMethod(cls, @selector(viewWillAppear:), (IMP)hw_viewWillAppear,
+                      (IMP *)&orig_viewWillAppear);
+        hookOwnMethod(cls, @selector(viewDidAppear:), (IMP)hw_viewDidAppear,
+                      (IMP *)&orig_viewDidAppear);
+        hookOwnMethod(cls, @selector(populateActions), (IMP)hw_populate,
+                      (IMP *)&orig_populate);
     } @catch (id e) {}
 }
 
