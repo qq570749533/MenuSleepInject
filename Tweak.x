@@ -1,21 +1,16 @@
-// MenuSleepInject 1.3.0
+// MenuSleepInject 1.4.0
 // 把「休眠」作为 CCRespring 快捷电源菜单的第一行条目。
 //
-// 与 2.0.0-32 原包插件保持一致的部分：
-//   - 条目文案「休眠」、图标 moon.zzz.fill、handler 发 Darwin 通知 lilliana.reverie.external
-//   - 父类接口 -addActionWithTitle:glyph:handler:
-//   - 首行对齐：_menuItems（数据层）+ _menuItemsContainer.arrangedSubviews（视图层）双写
-//   - 休眠条目自带分隔线取消隐藏
-//
-// 调整的部分（针对「同一控制中心会话内第二次展开卡在转圈胶囊」）：
-//   1) 注入时机前移到 viewDidLoad / populateActions（视图已加载），
-//      不在展开动画过程中的 viewWillAppear 里增删条目，避免动画期间重入布局。
-//   2) 所有顺序调整与隐藏操作包在 performWithoutAnimation + CATransaction 里，
-//      不触发额外的布局动画。
-//   3) viewDidAppear 只做一致性校验：条目为空 → 重放一次 populateActions；
-//      条目数与视图数不一致（说明我们的条目没生成视图）→ 重建一次。
-//      重建有次数上限，避免死循环。
-//   4) 条目按标题判重，永不重复添加。
+// 1.4.0 相对 1.3.0 的关键修正（1.3.0 的自愈会自己调 populateActions）：
+//   实测 -populateActions 是「追加」不是「重建」——它不清空 _menuItems，自己再调一次
+//   就会把 6 个原生条目再追加一遍，正好造成「注销/重启/… 出现两轮、休眠夹在中间」。
+//   所以这里立三条铁律：
+//     1) 绝不自己调用 populateActions；
+//     2) 每个实例最多注入 2 次（框架清空后可再补一次），其余情况只做校验；
+//     3) 每次注入/出现都对条目做一次按标题去重：重复条目连同其视图一起摘掉，
+//        把被上一次污染的状态就地修回一条一套。
+//   其余与 2.0.0-32 原包插件一致：文案「休眠」、moon.zzz.fill、Darwin 通知
+//   lilliana.reverie.external、addActionWithTitle:glyph:handler:、首行双写、分隔线反隐藏。
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -24,6 +19,7 @@
 #import <CoreFoundation/CoreFoundation.h>
 
 static NSString *const kSleepTitle = @"休眠";
+static const int kMaxInjectPerInstance = 2;
 
 static void ReveriePostSleep(void) {
     CFNotificationCenterPostNotification(
@@ -34,7 +30,6 @@ static void ReveriePostSleep(void) {
 
 #pragma mark - 反射工具
 
-// 沿父类链遍历 ivar；仅对象类型 ivar 取 object_getIvar，避免非对象位被当对象 retain。
 static void enumerateIvars(id self, void(^body)(Ivar iv, id val)) {
     Class cls = object_getClass(self);
     while (cls) {
@@ -75,9 +70,8 @@ static UIStackView *menuContainer(id self) {
 static NSString *itemTitle(id it) {
     if (!it) return nil;
     @try {
-        SEL s = @selector(title);
-        if ([it respondsToSelector:s]) {
-            id v = ((id(*)(id, SEL))objc_msgSend)(it, s);
+        if ([it respondsToSelector:@selector(title)]) {
+            id v = ((id(*)(id, SEL))objc_msgSend)(it, @selector(title));
             if (v) return [v description];
         }
     } @catch (id e) {}
@@ -98,7 +92,6 @@ static NSString *itemTitle(id it) {
     return nil;
 }
 
-// 视图经 _menuItem ivar 反指对应条目。
 static id menuItemOfView(UIView *v) {
     if (!v) return nil;
     unsigned int n = 0;
@@ -116,7 +109,6 @@ static id menuItemOfView(UIView *v) {
 
 static id sleepItemIn(id self) {
     NSMutableArray *items = menuItems(self);
-    if (!items) return nil;
     for (id it in items) {
         if ([[itemTitle(it) description] isEqualToString:kSleepTitle]) return it;
     }
@@ -132,62 +124,105 @@ static UIView *viewOfItem(id self, id item) {
     return nil;
 }
 
-#pragma mark - 首行对齐 / 分隔线
+#pragma mark - 注入次数（按实例记，不跨实例污染）
 
-// 数据层 + 视图层双写首行，全程关闭隐式动画。
-static void alignSleep(id self) {
+static char kInjectCountKey;
+
+static int injectCount(id self) {
+    NSNumber *n = objc_getAssociatedObject(self, &kInjectCountKey);
+    return n ? n.intValue : 0;
+}
+
+static void bumpInject(id self) {
+    objc_setAssociatedObject(self, &kInjectCountKey, @(injectCount(self) + 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+#pragma mark - 去重（修掉「两轮条目」这类被污染的状态）
+
+// 同名条目只保留第一条，多余的连同它的视图一起摘掉。
+// 原生 6 条标题各不相同，「休眠」也只有我们加，因此按标题去重是安全的。
+static void dedupeMenu(id self) {
     @try {
-        [UIView performWithoutAnimation:^{
-            NSMutableArray *items = menuItems(self);
-            if (items) {
-                NSUInteger idx = NSNotFound;
-                for (NSUInteger j = 0; j < items.count; j++) {
-                    if ([[itemTitle(items[j]) description] isEqualToString:kSleepTitle]) { idx = j; break; }
-                }
-                if (idx != NSNotFound && idx != 0) {
-                    id o = items[idx];
-                    [items removeObjectAtIndex:idx];
-                    [items insertObject:o atIndex:0];
-                }
-            }
+        NSMutableArray *items = menuItems(self);
+        if (!items || items.count < 2) return;
 
+        NSMutableSet *seen = [NSMutableSet set];
+        NSMutableArray *extra = [NSMutableArray array];
+        for (id it in [items copy]) {
+            NSString *t = itemTitle(it);
+            if (!t) continue;
+            if ([seen containsObject:t]) { [extra addObject:it]; }
+            else { [seen addObject:t]; }
+        }
+        if (extra.count == 0) return;
+
+        [UIView performWithoutAnimation:^{
             UIStackView *c = menuContainer(self);
-            if (c) {
-                NSArray *sub = c.arrangedSubviews;
-                NSUInteger vidx = NSNotFound;
-                for (NSUInteger j = 0; j < sub.count; j++) {
-                    if ([[itemTitle(menuItemOfView(sub[j])) description] isEqualToString:kSleepTitle]) { vidx = j; break; }
-                }
-                if (vidx != NSNotFound && vidx != 0) {
-                    UIView *v = sub[vidx];
+            for (id it in extra) {
+                UIView *v = viewOfItem(self, it);
+                if (v && c) {
                     [c removeArrangedSubview:v];
-                    [c insertArrangedSubview:v atIndex:0];
+                    [v removeFromSuperview];
                 }
+                [items removeObject:it];
             }
         }];
     } @catch (id e) {}
 }
 
-// 休眠条目自带的分隔线：框架已配好缩进/宽度/颜色，仅被隐藏；
-// 遍历公开 subviews 找到细横线（高度<=1pt 的非 label/image 视图）取消隐藏。
+#pragma mark - 首行对齐 / 分隔线
+
+static void alignSleep(id self) {
+    @try {
+        NSMutableArray *items = menuItems(self);
+        NSUInteger idx = NSNotFound;
+        if (items) {
+            for (NSUInteger j = 0; j < items.count; j++) {
+                if ([[itemTitle(items[j]) description] isEqualToString:kSleepTitle]) { idx = j; break; }
+            }
+        }
+        UIStackView *c = menuContainer(self);
+        NSUInteger vidx = NSNotFound;
+        if (c) {
+            NSArray *sub = c.arrangedSubviews;
+            for (NSUInteger j = 0; j < sub.count; j++) {
+                if ([[itemTitle(menuItemOfView(sub[j])) description] isEqualToString:kSleepTitle]) { vidx = j; break; }
+            }
+        }
+        if (idx == 0 && vidx == 0) return;   // 已经就位，不折腾
+
+        [UIView performWithoutAnimation:^{
+            if (idx != NSNotFound && idx != 0) {
+                id o = items[idx];
+                [items removeObjectAtIndex:idx];
+                [items insertObject:o atIndex:0];
+            }
+            if (c && vidx != NSNotFound && vidx != 0) {
+                UIView *v = c.arrangedSubviews[vidx];
+                [c removeArrangedSubview:v];
+                [c insertArrangedSubview:v atIndex:0];
+            }
+        }];
+    } @catch (id e) {}
+}
+
+// 休眠条目自带分隔线，框架默认 hidden，这里取消隐藏。
 static void showSleepSeparator(id self) {
     @try {
+        UIStackView *c = menuContainer(self);
+        if (!c) return;
         [UIView performWithoutAnimation:^{
-            UIStackView *c = menuContainer(self);
-            if (!c) return;
             for (UIView *v in c.arrangedSubviews) {
-                @try {
-                    if (![[itemTitle(menuItemOfView(v)) description] isEqualToString:kSleepTitle]) continue;
-                    for (UIView *sv in v.subviews) {
-                        @try {
-                            if (sv.frame.size.height <= 1.0
-                                && ![sv isKindOfClass:[UILabel class]]
-                                && ![sv isKindOfClass:[UIImageView class]]) {
-                                sv.hidden = NO;
-                            }
-                        } @catch (id e) {}
-                    }
-                } @catch (id e) {}
+                if (![[itemTitle(menuItemOfView(v)) description] isEqualToString:kSleepTitle]) continue;
+                for (UIView *sv in v.subviews) {
+                    @try {
+                        if (sv.frame.size.height <= 1.0
+                            && ![sv isKindOfClass:[UILabel class]]
+                            && ![sv isKindOfClass:[UIImageView class]]) {
+                            sv.hidden = NO;
+                        }
+                    } @catch (id e) {}
+                }
             }
         }];
     } @catch (id e) {}
@@ -201,75 +236,23 @@ static void addSleepItem(id self) {
      objc_msgSend)(self, addSel, kSleepTitle, glyph, handler);
 }
 
-// 保证条目存在并落在首行；返回是否可对齐（条目为空时不注入）。
-static BOOL ensureSleepItem(id self) {
+#pragma mark - 保证首行条目存在（绝不自调 populateActions）
+
+static void ensureSleepItem(id self) {
     @try {
         NSMutableArray *items = menuItems(self);
-        if (!items || items.count == 0) return NO;   // 原生条目尚未 populate，跳过
+        if (!items) return;
 
-        if (!sleepItemIn(self)) {
+        dedupeMenu(self);            // 先修掉可能已经重复的状态
+
+        if (items.count == 0) return;   // 原生条目还没 populate，等下一次时机
+
+        if (!sleepItemIn(self) && injectCount(self) < kMaxInjectPerInstance) {
+            bumpInject(self);
             addSleepItem(self);
         }
         alignSleep(self);
         showSleepSeparator(self);
-        return YES;
-    } @catch (id e) {}
-    return NO;
-}
-
-#pragma mark - 自愈
-
-static char kHealCountKey;
-
-static int healCount(id self) {
-    NSNumber *n = objc_getAssociatedObject(self, &kHealCountKey);
-    return n ? n.intValue : 0;
-}
-
-static void bumpHeal(id self) {
-    objc_setAssociatedObject(self, &kHealCountKey, @(healCount(self) + 1), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-}
-
-// 一致性问题自愈（每次实例内最多 2 次，避免循环）：
-//   1) 条目为空：说明 populate 没跑成功，补跑一次 populateActions。
-//   2) 条目数与视图数不符、且休眠条目没有对应视图：
-//      把休眠条目从数据层撤掉，先恢复成框架原生的自洽状态（菜单可正常显示），
-//      再延迟重加一次，让框架在新状态下为它生成视图。
-static void healIfNeeded(id self, BOOL allowRebuild) {
-    @try {
-        NSMutableArray *items = menuItems(self);
-        UIStackView *c = menuContainer(self);
-        if (!items) return;
-        if (!allowRebuild) return;
-        if (healCount(self) >= 2) return;
-
-        BOOL empty = (items.count == 0);
-        id sleep = sleepItemIn(self);
-        BOOL sleepHasView = (sleep != nil && viewOfItem(self, sleep) != nil);
-        BOOL mismatch = (c && items.count != c.arrangedSubviews.count);
-
-        if (empty) {
-            bumpHeal(self);
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                @try {
-                    [UIView performWithoutAnimation:^{
-                        ((void(*)(id, SEL))objc_msgSend)(self, sel_registerName("populateActions"));
-                    }];
-                    ensureSleepItem(self);
-                } @catch (id e) {}
-            });
-            return;
-        }
-
-        if (mismatch && sleep && !sleepHasView) {
-            bumpHeal(self);
-            [items removeObject:sleep];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                ensureSleepItem(self);
-            });
-        }
     } @catch (id e) {}
 }
 
@@ -280,13 +263,12 @@ static void (*orig_populate)(id, SEL);
 static void (*orig_viewWillAppear)(id, SEL, BOOL);
 static void (*orig_viewDidAppear)(id, SEL, BOOL);
 
-// 视图加载完成：此时容器已建好、条目已 populate，是最稳的注入点。
 static void hw_viewDidLoad(id self, SEL _cmd) {
     if (orig_viewDidLoad) { orig_viewDidLoad(self, _cmd); }
     ensureSleepItem(self);
 }
 
-// populateActions 会在每次重建条目时被调用；视图已加载则顺便补注入。
+// populateActions 只观察、只去重，绝不自己再调用一次。
 static void hw_populate(id self, SEL _cmd) {
     if (orig_populate) { orig_populate(self, _cmd); }
     @try {
@@ -295,33 +277,16 @@ static void hw_populate(id self, SEL _cmd) {
     } @catch (id e) {}
 }
 
-// 展开前不增删条目，只做低成本校正（条目已在 viewDidLoad 阶段准备好）。
 static void hw_viewWillAppear(id self, SEL _cmd, BOOL animated) {
     if (orig_viewWillAppear) { orig_viewWillAppear(self, _cmd, animated); }
-    @try {
-        NSMutableArray *items = menuItems(self);
-        if (items && items.count == 0) {
-            // 上一轮展开被中断（例如点了休眠后设备睡眠）会留下空清单，
-            // 这里在布局前补跑一次 populate，避免整块菜单停在空白态。
-            [UIView performWithoutAnimation:^{
-                ((void(*)(id, SEL))objc_msgSend)(self, sel_registerName("populateActions"));
-            }];
-        }
-        if (sleepItemIn(self)) { alignSleep(self); }
-    } @catch (id e) {}
+    ensureSleepItem(self);
 }
 
-// 展开完成后校验：条目/视图是否完整；异常则自愈，避免下次展开沿用坏状态。
 static void hw_viewDidAppear(id self, SEL _cmd, BOOL animated) {
     if (orig_viewDidAppear) { orig_viewDidAppear(self, _cmd, animated); }
-    @try {
-        ensureSleepItem(self);
-        healIfNeeded(self, YES);
-    } @catch (id e) {}
+    ensureSleepItem(self);
 }
 
-// 只改本类自有方法：继承来的方法先在本类补一份实现，原实现记为 super IMP，
-// 避免直接改到父类（会污染所有 CCUIMenuModule 控制器）。
 static BOOL classImplementsSelector(Class cls, SEL sel) {
     unsigned int n = 0;
     Method *ms = class_copyMethodList(cls, &n);
@@ -333,16 +298,15 @@ static BOOL classImplementsSelector(Class cls, SEL sel) {
     return found;
 }
 
+// 只改本类自有方法；继承来的先在本类补一份，避免污染父类（会影响所有 CCUIMenuModule）。
 static void swizzleOwn(Class cls, SEL sel, IMP newImp, void **origOut) {
     Method m = class_getInstanceMethod(cls, sel);
     if (!m) return;
-
     IMP inherited = method_getImplementation(m);
+    if (origOut && *origOut == NULL) { *origOut = (void *)inherited; }
     if (classImplementsSelector(cls, sel)) {
-        if (origOut && *origOut == NULL) { *origOut = (void *)inherited; }
         method_setImplementation(m, newImp);
     } else {
-        if (origOut && *origOut == NULL) { *origOut = (void *)inherited; }
         class_addMethod(cls, sel, newImp, method_getTypeEncoding(m));
     }
 }
@@ -352,8 +316,7 @@ static void swizzleWhenReady(void) {
         static int retries = 0;
         Class cls = objc_getClass("CCRespringCCUIMenuModuleViewController");
         if (!cls) {
-            retries++;
-            if (retries > 20) return;
+            if (++retries > 20) return;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{ swizzleWhenReady(); });
             return;
