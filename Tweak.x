@@ -1,4 +1,4 @@
-// MenuSleepInject 1.9.5
+// MenuSleepInject 1.9.6
 //
 // 1.9.0 装上直接安全模式 —— 崩点几乎可以肯定是"在 populate 里把 _menuItemsContainer
 // 的既有行全部 removeArrangedSubview + removeFromSuperview"，在系统正跑动画/布局时
@@ -26,6 +26,8 @@
 #include <string.h>
 
 static NSString *const kSleepTitle = @"休眠";
+
+static void updateContentHeight(id self, const char *tag);
 
 static void (*orig_populate)(id, SEL);
 static void (*orig_viewWillAppear)(id, SEL, BOOL);
@@ -257,6 +259,7 @@ static BOOL restoreMenu(id self) {
     [UIView performWithoutAnimation:^{
         alignSleep(self);
         revealSeparators(self);
+        updateContentHeight(self, "restore");
     }];
     [c setNeedsLayout];
     hideSpinner(self);
@@ -353,12 +356,39 @@ static void replaceContentVC(id self) {
     }
 }
 
+// 1.9.5 探针结论：内容页的视图一直在窗口里（window 非 0）、7 条 7 行也都在，
+// 但内容页 view 的高度只有头部那么高（vh=77），行都被压在可视区外 —— 所以
+// 看起来就是"空的 + 转圈"。真正缺的是"按内容把高度报上去"。
+static void updateContentHeight(id self, const char *tag) {
+    UIStackView *c = menuContainer(self);
+    UIView *v = ((UIView *(*)(id, SEL))objc_msgSend)(self, @selector(view));
+    if (!c || !v) return;
+
+    [v setNeedsLayout];
+    [v layoutIfNeeded];
+
+    CGFloat top = c.frame.origin.y;
+    CGFloat ch = c.frame.size.height;
+    if (ch <= 1) return;
+
+    CGFloat want = top + ch;
+    CGSize cur = ((CGSize(*)(id, SEL))objc_msgSend)(self, @selector(preferredContentSize));
+    if (fabs(want - cur.height) < 0.5) return;
+
+    CGSize nps = CGSizeMake(cur.width, want);
+    ((void(*)(id, SEL, CGSize))objc_msgSend)(self, @selector(setPreferredContentSize:), nps);
+    SEL upd = sel_registerName("setNeedsUpdateOfPreferredContentSize");
+    if ([self respondsToSelector:upd]) { ((void(*)(id, SEL))objc_msgSend)(self, upd); }
+    MSILog("%s: height %.1f -> %.1f (top=%.1f stack=%.1f)", tag, cur.height, want, top, ch);
+}
+
 static void ensureSleepFirst(id self, const char *tag) {
     if (!canTouchMenu(self)) { MSILog("%s: menu not ready, skip", tag); return; }
     if (sleepItemIn(self) == nil) { addSleepItem(self); }
     [UIView performWithoutAnimation:^{
         alignSleep(self);
         revealSeparators(self);
+        updateContentHeight(self, tag);
     }];
     hideSpinner(self);
 }
@@ -451,9 +481,7 @@ static void hw_viewDidDisappear(id self, SEL _cmd, BOOL animated) {
         NSMutableArray *items = menuItems(self);
         MSILog("viewDidDisappear: items=%lu self=%p", (unsigned long)items.count, self);
         if (items.count > 0) { cacheMenu(self); }
-        dumpObject(ivarValue(self, "_module"), "disappear module");
-        dumpObject(self, "disappear vc");
-        replaceContentVC(self);
+
     } @catch (id e) {}
 }
 
@@ -491,7 +519,7 @@ static void swizzleWhenReady(void) {
                            dispatch_get_main_queue(), ^{ swizzleWhenReady(); });
             return;
         }
-        MSILog("=== MenuSleepInject 1.9.5 loaded ===");
+        MSILog("=== MenuSleepInject 1.9.6 loaded ===");
         dumpMethods(cls);
         dumpMethods(class_getSuperclass(cls));
         Class mcls = objc_getClass("CCRespring");
