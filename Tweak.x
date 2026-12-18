@@ -351,8 +351,10 @@ static BOOL restoreMenu(id self) {
     return YES;
 }
 
-// 三个时机共用的处理：非空只补休眠，空清单先缓存重建、再走首次建条
-static void ensureMenu(id self, const char *tag, BOOL useOrigPopulate, void (*orig)(id, SEL), SEL _cmd) {
+// 三个时机共用的处理：非空只补休眠，空清单先缓存重建，最后交回"首次建条"的路径。
+// 注意：只有在 populate 自身这一层才加休眠 —— 另两个时机若先加休眠再转发 populateActions，
+// 转发进来时清单已非空，populate 的防重复逻辑会拒绝追加，原生 6 条就建不出来。
+static void ensureMenu(id self, const char *tag, BOOL inPopulate, void (*orig)(id, SEL), SEL _cmd) {
     NSMutableArray *items = menuItems(self);
     if (!items || menuContainer(self) == nil) {
         if (orig) { orig(self, _cmd); }
@@ -368,15 +370,16 @@ static void ensureMenu(id self, const char *tag, BOOL useOrigPopulate, void (*or
     // 空清单：先用缓存整套重建（同一实例原实现只建一次，再调只返回 0 条）
     if (restoreMenu(self)) { return; }
 
-    // 真正的首次：先加休眠，再让原实现追加 6 条 → 7 条、休眠第一行
-    addSleepItem(self);
-    if (useOrigPopulate && orig) {
-        orig(self, _cmd);
+    // 真正的首次
+    if (inPopulate) {
+        addSleepItem(self);          // 先加休眠，再让原实现追加 6 条 → 7 条、休眠第一行
+        if (orig) { orig(self, _cmd); }
+        ensureSleepFirst(self, tag);
+        cacheMenu(self);
     } else {
+        // 原样转发给 populate（休眠由它加），自己不要再加，否则会把首次建条挡掉
         ((void(*)(id, SEL))objc_msgSend)(self, sel_registerName("populateActions"));
     }
-    ensureSleepFirst(self, tag);
-    cacheMenu(self);
 }
 
 #pragma mark - hook
