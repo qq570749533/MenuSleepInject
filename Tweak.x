@@ -102,8 +102,8 @@ static NSArray *gCachedViews;   // 与行一一对应的行视图，只在图标
 // 条目的 handler 是 block（type 编码 "@?"），图标是 UIImage；两者都藏在无名 ivar 里，
 // 只有这一步需要枚举，抽完存进 gRows，后续重建直接用。
 static void extractItemParts(id it, MSIRow *row) {
-    row->title = itemTitle(it);
     if (!it) return;
+    row->title = itemTitle(it);
 
     Class cls = object_getClass(it);
     while (cls && cls != [NSObject class]) {
