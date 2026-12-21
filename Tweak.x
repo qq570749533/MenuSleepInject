@@ -227,7 +227,12 @@ static void syncVisibleMenuItems(id self) {
     Ivar iv = class_getInstanceVariable(object_getClass(self), "_visibleMenuItems");
     if (!iv) return;
 
-    double *p = (double *)((char *)(__bridge void *)self + ivar_getOffset(iv));
+    // 仅标量数值 ivar 按偏移读写；对象 / 结构体类型跳过，避免按错误类型写错内存。
+    const char *type = ivar_getTypeEncoding(iv);
+    if (!type || !(type[0]=='d' || type[0]=='f' || type[0]=='c' || type[0]=='i' ||
+                   type[0]=='s' || type[0]=='l' || type[0]=='q' || type[0]=='b')) return;
+
+    double *p = (double *)((char *)self + ivar_getOffset(iv));
     if (!p) return;
 
     double want = (double)items.count;
