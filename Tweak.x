@@ -232,7 +232,7 @@ static void syncVisibleMenuItems(id self) {
     if (!type || !(type[0]=='d' || type[0]=='f' || type[0]=='c' || type[0]=='i' ||
                    type[0]=='s' || type[0]=='l' || type[0]=='q' || type[0]=='b')) return;
 
-    double *p = (double *)((char *)self + ivar_getOffset(iv));
+    double *p = (double *)((char *)((__bridge void *)self) + ivar_getOffset(iv));
     if (!p) return;
 
     double want = (double)items.count;
