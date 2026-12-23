@@ -361,8 +361,8 @@ static void hw_viewWillAppear(id self, SEL _cmd, BOOL animated) {
 static void hw_viewDidAppear(id self, SEL _cmd, BOOL animated) {
     if (orig_viewDidAppear) { orig_viewDidAppear(self, _cmd, animated); }
     @try {
+        // 缓存时机由 ensureMenu 内部（非空/首次 populate 分支）与 viewDidDisappear 兜底覆盖，此处不再重复抽取。
         ensureMenu(self, NO, NULL, _cmd);
-        cacheMenu(self);
     } @catch (id e) {}
 }
 
