@@ -95,8 +95,7 @@ typedef struct {
     id handler;
 } MSIRow;
 
-enum { kRowCapacity = kFullItemCount + 1 };   // gRows 硬上界：条目再多也只缓存前这么多行
-static MSIRow gRows[kRowCapacity];
+static MSIRow gRows[kFullItemCount + 1];
 static int gRowCount;
 static NSArray *gCachedViews;   // 与行一一对应的行视图，只在图标缺失时用来兜底取图
 
@@ -143,10 +142,7 @@ static void cacheMenu(id self) {
 
     NSUInteger ic = items.count, vc = c.arrangedSubviews.count;
     if (ic < (NSUInteger)kFullItemCount || vc != ic) return;   // 只缓存完整的一套
-    // 超出容量的条目只能截断缓存，故「更完整」也以容量为限比较，
-    // 否则条目 > 容量时每次调用都会误判缓存不完整而反复重抽。
-    NSUInteger cacheable = ic < (NSUInteger)kRowCapacity ? ic : (NSUInteger)kRowCapacity;
-    if (gRowCount >= (int)cacheable) return;                   // 已有同等或更完整的缓存
+    if (gRowCount >= (int)ic) return;                          // 已有同等或更完整的缓存
 
     gRowCount = 0;
     NSUInteger idx = 0;
@@ -157,8 +153,7 @@ static void cacheMenu(id self) {
             row.glyph = glyphInView(c.arrangedSubviews[idx]);
         }
         idx++;
-        // 硬上界：条目数超过容量时截断，绝不写穿静态数组
-        if (row.title && row.handler && gRowCount < kRowCapacity) { gRows[gRowCount++] = row; }
+        if (row.title && row.handler) { gRows[gRowCount++] = row; }
     }
     gCachedViews = [c.arrangedSubviews copy];
 }
@@ -232,45 +227,16 @@ static void syncVisibleMenuItems(id self) {
     Ivar iv = class_getInstanceVariable(object_getClass(self), "_visibleMenuItems");
     if (!iv) return;
 
-    // 仅标量数值 ivar 按其类型编码的真实宽度读写：int/bool/float 等窄类型
-    // 若一律按 double* 写 8 字节会踩相邻 ivar。未知类型（含位域 "bN"、
-    // 对象、结构体、指针）一律不写。标量编码恰为单字符，故要求 type[1]=='\0'。
+    // 仅标量数值 ivar 按偏移读写；对象 / 结构体类型跳过，避免按错误类型写错内存。
     const char *type = ivar_getTypeEncoding(iv);
-    if (!type || !type[0] || type[1] != '\0') return;
+    if (!type || !(type[0]=='d' || type[0]=='f' || type[0]=='c' || type[0]=='i' ||
+                   type[0]=='s' || type[0]=='l' || type[0]=='q' || type[0]=='b')) return;
 
-    char *base = (char *)((__bridge void *)self) + ivar_getOffset(iv);
-    NSUInteger count = items.count;
+    double *p = (double *)((char *)((__bridge void *)self) + ivar_getOffset(iv));
+    if (!p) return;
 
-    switch (type[0]) {
-        case 'c': { signed char *p = (signed char *)base;
-                    if (*p != (signed char)count) { *p = (signed char)count; } break; }
-        case 'C': { unsigned char *p = (unsigned char *)base;
-                    if (*p != (unsigned char)count) { *p = (unsigned char)count; } break; }
-        case 'B': { unsigned char *p = (unsigned char *)base;   // 按字节读写，避免 _Bool 非法表示的 UB
-                    unsigned char want = (unsigned char)(count != 0);
-                    if (*p != want) { *p = want; } break; }
-        case 's': { short *p = (short *)base;
-                    if (*p != (short)count) { *p = (short)count; } break; }
-        case 'S': { unsigned short *p = (unsigned short *)base;
-                    if (*p != (unsigned short)count) { *p = (unsigned short)count; } break; }
-        case 'i': { int *p = (int *)base;
-                    if (*p != (int)count) { *p = (int)count; } break; }
-        case 'I': { unsigned int *p = (unsigned int *)base;
-                    if (*p != (unsigned int)count) { *p = (unsigned int)count; } break; }
-        case 'l': { long *p = (long *)base;
-                    if (*p != (long)count) { *p = (long)count; } break; }
-        case 'L': { unsigned long *p = (unsigned long *)base;
-                    if (*p != (unsigned long)count) { *p = (unsigned long)count; } break; }
-        case 'q': { long long *p = (long long *)base;
-                    if (*p != (long long)count) { *p = (long long)count; } break; }
-        case 'Q': { unsigned long long *p = (unsigned long long *)base;
-                    if (*p != (unsigned long long)count) { *p = (unsigned long long)count; } break; }
-        case 'f': { float *p = (float *)base;
-                    if (fabsf(*p - (float)count) >= 0.01f) { *p = (float)count; } break; }
-        case 'd': { double *p = (double *)base;
-                    if (fabs(*p - (double)count) >= 0.01) { *p = (double)count; } break; }
-        default:  return;   // 未知类型不写
-    }
+    double want = (double)items.count;
+    if (fabs(*p - want) >= 0.01) { *p = want; }
 }
 
 static void updateContentHeight(id self) {
