@@ -1,84 +1,92 @@
 name: Build MenuSleepInject
 
+env:
+  THEOS: ${{ github.workspace }}/theos
+
 on:
   push:
     branches: [ main ]
   workflow_dispatch:
 
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
+    name: Build (intel, 免 brew)
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
-
-      - name: 安装工具链
+      - name: Setup Environment
         run: |
-          brew install ldid dpkg xz zstd
-          echo "THEOS=$HOME/theos" >> $GITHUB_ENV
-          echo "$HOME/theos/bin" >> $GITHUB_PATH
-
-      - name: 准备 Theos 与 iOS 16.5 SDK
+          echo "$THEOS/bin" >> "$GITHUB_PATH"
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+          echo "THEOS_IGNORE_PARALLEL_BUILDING_NOTICE=yes" >> "$HOME/.theosrc"
+      - name: Checkout Theos
+        uses: actions/checkout@v4
+        with:
+          repository: theos/theos
+          path: theos
+          submodules: recursive
+      - name: Install iOS SDK (iPhoneOS 16.5)
         run: |
-          git clone --recursive https://github.com/theos/theos.git "$HOME/theos"
-          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git /tmp/theos-sdks
-          git -C /tmp/theos-sdks sparse-checkout set iPhoneOS16.5.sdk
-          mkdir -p "$HOME/theos/sdks"
-          cp -R /tmp/theos-sdks/iPhoneOS16.5.sdk "$HOME/theos/sdks/"
-          ls "$HOME/theos/sdks"
-
-      - name: 编译（arm64 + arm64e）
+          set -euo pipefail
+          mkdir -p "$THEOS/sdks"
+          SDK_STAGE="$(mktemp -d)"
+          trap 'rm -rf "$SDK_STAGE"' EXIT
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git "$SDK_STAGE/sdks"
+          git -C "$SDK_STAGE/sdks" sparse-checkout set iPhoneOS16.5.sdk
+          cp -R "$SDK_STAGE/sdks/iPhoneOS16.5.sdk" "$THEOS/sdks/"
+          ls -1 "$THEOS/sdks"
+      - name: 编译（arm64 + arm64e，codesign 代 ldid）
         run: |
-          make clean || true
-          make -j"$(sysctl -n hw.ncpu)"
-
+          set -euo pipefail
+          make clean FINALPACKAGE=1 TARGET_CODESIGN=codesign "TARGET_CODESIGN_FLAGS=-f -s -" || true
+          make -j"$(sysctl -n hw.ncpu)" FINALPACKAGE=1 TARGET_CODESIGN=codesign "TARGET_CODESIGN_FLAGS=-f -s -"
       - name: 切 thin arm64e 并重签
         run: |
-          set -e
+          set -euo pipefail
           FAT=$(find .theos/obj -name 'MenuSleepInject.dylib' -not -path '*arm64*' | head -1)
           [ -n "$FAT" ] || FAT=$(find .theos/obj -maxdepth 2 -name 'MenuSleepInject.dylib' | head -1)
           echo "FAT=$FAT"
           lipo -info "$FAT"
-          mkdir -p out
-          lipo "$FAT" -thin arm64e -o out/MenuSleepInject.dylib
-          ldid -S out/MenuSleepInject.dylib
-          echo "--- 复验 ---"
-          lipo -info out/MenuSleepInject.dylib
-          ldid -d out/MenuSleepInject.dylib | head -5
-          echo "--- 关键串 ---"
-          strings -a out/MenuSleepInject.dylib | grep -E "CCRespringCCUIMenuModuleViewController|moon.zzz.fill|lilliana.reverie.external|_menuItemsContainer"
-
-      - name: 组装 RootHide 规范 deb（无前缀 / arm64e）
-        run: |
-          set -e
-          PKG=build_pkg
-          rm -rf "$PKG"
-          mkdir -p "$PKG/DEBIAN" "$PKG/Library/MobileSubstrate/DynamicLibraries"
-          cp control "$PKG/DEBIAN/control"
-          cp out/MenuSleepInject.dylib "$PKG/Library/MobileSubstrate/DynamicLibraries/"
-          cp MenuSleepInject.plist "$PKG/Library/MobileSubstrate/DynamicLibraries/"
-          mkdir -p packages
-          VER=$(sed -n "s/^Version: *//p" control)
-          OUT="packages/com.sini.menusleepinject_${VER}_iphoneos-arm64e.deb"
-          dpkg-deb --root-owner-group -Zzstd -z19 -b "$PKG" "$OUT" \
-            || dpkg-deb --root-owner-group -Zxz -z9 -b "$PKG" "$OUT"
-          ar t "$OUT"
-          ls -la packages/
-
+          mkdir -p build_pkg/Library/MobileSubstrate/DynamicLibraries
+          lipo "$FAT" -thin arm64e -o build_pkg/Library/MobileSubstrate/DynamicLibraries/MenuSleepInject.dylib
+          codesign -f -s - --digest-algorithm sha256 -i MenuSleepInject.dylib build_pkg/Library/MobileSubstrate/DynamicLibraries/MenuSleepInject.dylib
+          cp MenuSleepInject.plist build_pkg/Library/MobileSubstrate/DynamicLibraries/
+          lipo -info build_pkg/Library/MobileSubstrate/DynamicLibraries/MenuSleepInject.dylib
+          strings -a build_pkg/Library/MobileSubstrate/DynamicLibraries/MenuSleepInject.dylib | grep -E "CCRespringCCUIMenuModuleViewController|moon.zzz.fill|lilliana.reverie.external|_menuItemsContainer"
+      - name: 组装 RootHide deb（免 brew/dpkg）
+        run: STAGE_DIR=build_pkg sh scripts/pack-deb.sh
       - name: 解包复验
         run: |
-          set -e
+          set -euo pipefail
           DEB=$(ls packages/*.deb | head -1)
-          rm -rf vrf && mkdir vrf
-          dpkg-deb -x "$DEB" vrf
-          dpkg-deb -f "$DEB" Package Version Architecture Depends Pre-Depends
-          echo "--- 文件清单（无 var/jb 前缀）---"
-          find vrf -type f | sort
-          lipo -info vrf/Library/MobileSubstrate/DynamicLibraries/MenuSleepInject.dylib
-          ldid -d vrf/Library/MobileSubstrate/DynamicLibraries/MenuSleepInject.dylib
-          plutil -p vrf/Library/MobileSubstrate/DynamicLibraries/MenuSleepInject.plist
-
+          echo "DEB=$DEB"
+          ls -la packages/
+          python3 - "$DEB" <<'PY'
+          import sys, tarfile, io
+          data=open(sys.argv[1],'rb').read()
+          assert data[:8]==b'!<arch>\n', 'bad ar magic'
+          off=8; members={}
+          while off+60<=len(data):
+              hdr=data[off:off+60]; name=hdr[:16].decode().strip(); size=int(hdr[48:58])
+              members[name]=data[off+60:off+60+size]; off+=60+size+(size%2)
+          print('members',list(members))
+          assert members['debian-binary'].strip()==b'2.0'
+          ctl=tarfile.open(fileobj=io.BytesIO(members['control.tar.xz'])).extractfile('./control').read().decode()
+          print(ctl)
+          assert 'Version: 1.0.1' in ctl and 'iphoneos-arm64e' in ctl
+          names=tarfile.open(fileobj=io.BytesIO(members['data.tar.xz'])).getnames()
+          print(names)
+          assert any(n.endswith('MenuSleepInject.dylib') for n in names)
+          assert not any('var/jb' in n for n in names)
+          print('deb OK')
+          PY
       - name: 上传产物
         uses: actions/upload-artifact@v4
         with:
           name: MenuSleepInject-deb
           path: packages/*.deb
+          if-no-files-found: error
