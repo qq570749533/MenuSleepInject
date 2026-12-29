@@ -100,6 +100,25 @@ static MSIRow gRows[kRowCapacity];
 static int gRowCount;
 static NSArray *gCachedViews;   // 与行一一对应的行视图，只在图标缺失时用来兜底取图
 
+// MSIRow 是 C struct，ARC 不 retain struct 字段：title/glyph/handler 存进 gRows
+// 时必须显式 CFRetain，否则条目对象/handler block 随菜单实例释放后就是野指针
+// （title 还可能是 autoreleased 的 description 临时串）。换缓存时逐行 CFRelease。
+static void retainRow(MSIRow *row) {
+    if (row->title)   CFRetain((__bridge CFTypeRef)row->title);
+    if (row->glyph)   CFRetain((__bridge CFTypeRef)row->glyph);
+    if (row->handler) CFRetain((__bridge CFTypeRef)row->handler);   // block 被 retain 即拷贝到堆
+}
+
+static void clearCachedRows(void) {
+    for (int i = 0; i < gRowCount; i++) {
+        if (gRows[i].title)   CFRelease((__bridge CFTypeRef)gRows[i].title);
+        if (gRows[i].glyph)   CFRelease((__bridge CFTypeRef)gRows[i].glyph);
+        if (gRows[i].handler) CFRelease((__bridge CFTypeRef)gRows[i].handler);
+        gRows[i] = (MSIRow){ nil, nil, nil };
+    }
+    gRowCount = 0;
+}
+
 // 条目的 handler 是 block（type 编码 "@?"），图标是 UIImage；两者都藏在无名 ivar 里，
 // 只有这一步需要枚举，抽完存进 gRows，后续重建直接用。
 static void extractItemParts(id it, MSIRow *row) {
@@ -148,7 +167,7 @@ static void cacheMenu(id self) {
     NSUInteger cacheable = ic < (NSUInteger)kRowCapacity ? ic : (NSUInteger)kRowCapacity;
     if (gRowCount >= (int)cacheable) return;                   // 已有同等或更完整的缓存
 
-    gRowCount = 0;
+    clearCachedRows();   // 先释放旧缓存三件套，再抽新的
     NSUInteger idx = 0;
     for (id it in items) {
         MSIRow row = { nil, nil, nil };
@@ -157,8 +176,12 @@ static void cacheMenu(id self) {
             row.glyph = glyphInView(c.arrangedSubviews[idx]);
         }
         idx++;
-        // 硬上界：条目数超过容量时截断，绝不写穿静态数组
-        if (row.title && row.handler && gRowCount < kRowCapacity) { gRows[gRowCount++] = row; }
+        // 硬上界：条目数超过容量时截断，绝不写穿静态数组；
+        // 存入即显式 retain（struct 字段 ARC 不管），未存入的行不 retain、随条目自然释放
+        if (row.title && row.handler && gRowCount < kRowCapacity) {
+            retainRow(&row);
+            gRows[gRowCount++] = row;
+        }
     }
     gCachedViews = [c.arrangedSubviews copy];
 }
