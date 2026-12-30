@@ -1,4 +1,20 @@
-# 电源菜单补丁（MenuSleepInject）
+# 电源菜单补丁
+
+电源菜单补丁：给 CCRespring 快捷电源菜单注入「休眠」条目（thin arm64e / RootHide）
+
+## 基本信息
+
+- 包名：`com.sini.menusleepinject`
+- 当前版本：`1.0.2`
+- 架构：`iphoneos-arm64e`
+- 依赖：`mobilesubstrate (>= 0.9.5000), firmware (>= 14.0)`
+- 构建：GitHub Actions，Intel 免 brew（macos-15-intel）
+
+## 功能
+
+- 给 CCRespring 快捷电源菜单注入「休眠」条目。
+
+## 详细说明
 
 给 CCRespring 的「快捷电源」菜单注入「休眠」首行条目，并修掉「同一会话内第二次长按变空菜单」的问题。
 
